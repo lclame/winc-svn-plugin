@@ -18,12 +18,136 @@ pub struct Entry {
     pub revision: u64,
     pub author: String,
     pub date: String,
+    pub timestamp: Option<i64>,
     pub message: String,
     pub paths: Vec<Change>,
+    directories: Vec<usize>,
     pub selected: Option<usize>,
 }
 
+fn repository_target(path: &str, peg_rev: u64) -> Result<String> {
+    const ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'/')
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    ensure!(
+        path.starts_with('/') && !path.split('/').any(|p| p == ".."),
+        t("script.invalidLogPath")
+    );
+    Ok(format!("^{}@{peg_rev}", utf8_percent_encode(path, ESCAPE)))
+}
+
+pub enum FileDiff {
+    Text([Value; 2]),
+    Sizes {
+        base: u64,
+        before: Option<u64>,
+        after: Option<u64>,
+    },
+    Patch,
+}
+
+fn binary_format(path: &str) -> bool {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    // Avoid fetching large, known binary formats just to measure them.
+    const BINARY: &[&str] = &[
+        "pdf", "doc", "docx", "docm", "xls", "xlsx", "xlsm", "ppt", "pptx", "pptm", "ods", "odt",
+        "odp", "png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff", "heic", "avif",
+        "psd", "zip", "7z", "rar", "gz", "tar", "mp3", "mp4", "wav", "mov", "avi", "mkv", "exe",
+        "dll", "bin",
+    ];
+    BINARY.contains(&ext.to_ascii_lowercase().as_str())
+}
+
+impl Svn {
+    fn repository_size(&self, path: &str, rev: u64) -> Result<u64> {
+        let target = repository_target(path, rev)?;
+        let xml = self.xml(&["info", "--xml", "--", &target])?;
+        let doc = Document::parse(&xml)?;
+        if let Some(size) = doc
+            .descendants()
+            .find(|n| n.has_tag_name("entry"))
+            .and_then(|n| n.attribute("size"))
+        {
+            return Ok(size.parse()?);
+        }
+        // Older clients may omit the size from svn info.
+        Ok(self.run(&["cat", "--", &target])?.len() as u64)
+    }
+}
+
 impl Entry {
+    /// Read both sides at fixed repository revisions, even if the path has
+    /// since been deleted, renamed or reused in the working copy.
+    pub fn file_versions(&self, svn: &Svn, index: usize, limit: usize) -> Result<FileDiff> {
+        let (action, path, source, copy_rev) =
+            self.paths.get(index).context(t("script.invalidLogPath"))?;
+        if self.directories.contains(&index) {
+            return Ok(FileDiff::Patch);
+        }
+        let rev = self.revision;
+        let (old_path, old_rev) = if action == "A" && !source.is_empty() {
+            (
+                source,
+                copy_rev
+                    .parse::<u64>()
+                    .context(t("script.invalidRevision"))?,
+            )
+        } else {
+            (
+                path,
+                rev.checked_sub(1).context(t("script.invalidRevision"))?,
+            )
+        };
+        let added = action == "A" && source.is_empty();
+        let deleted = action == "D";
+        if binary_format(path) || binary_format(old_path) {
+            return Ok(FileDiff::Sizes {
+                base: old_rev,
+                before: (!added)
+                    .then(|| svn.repository_size(old_path, old_rev))
+                    .transpose()?,
+                after: (!deleted)
+                    .then(|| svn.repository_size(path, rev))
+                    .transpose()?,
+            });
+        }
+
+        let read = |name: &str, revision: u64, absent: bool| -> Result<Vec<u8>> {
+            if absent {
+                return Ok(Vec::new());
+            }
+            let target = repository_target(name, revision)?;
+            svn.run(&["cat", "-r", &revision.to_string(), "--", &target])
+        };
+        let left = read(old_path, old_rev, added)?;
+        let right = read(path, rev, deleted)?;
+        let text = |bytes| {
+            std::str::from_utf8(bytes)
+                .ok()
+                .filter(|s| !s.contains('\0'))
+        };
+        let (Some(a), Some(b)) = (text(&left), text(&right)) else {
+            return Ok(FileDiff::Sizes {
+                base: old_rev,
+                before: (!added).then_some(left.len() as u64),
+                after: (!deleted).then_some(right.len() as u64),
+            });
+        };
+        // An unchanged file can still have a property diff.
+        if a.len() + b.len() > limit || (action == "M" && a == b) {
+            return Ok(FileDiff::Patch);
+        }
+        Ok(FileDiff::Text([
+            json!({"title":format!("r{old_rev} · {old_path}"),"text":a}),
+            json!({"title":format!("r{rev} · {path}"),"text":b}),
+        ]))
+    }
+
     pub fn matches(&self, query: &str) -> bool {
         query.is_empty()
             || format!("r{}", self.revision).contains(query)
@@ -83,12 +207,8 @@ impl Log {
         let paths = self.paths.get(&rev).context(t("script.invalidRevision"))?;
         let change = request["index"]
             .as_u64()
-            .map(|index| {
-                paths
-                    .get(index as usize)
-                    .context(t("script.invalidLogPath"))
-            })
-            .transpose()?;
+            .and_then(|i| paths.get(i as usize))
+            .context(t("script.invalidLogPath"))?;
         let data = svn.log_diff(rev, change)?;
         Ok(if data.is_empty() {
             t("log.noDiff").into()
@@ -154,18 +274,18 @@ impl Svn {
                 return Ok((entries, true));
             }
             let date = child_text(node, "date");
-            let date = if date.is_empty() {
-                String::new()
-            } else {
-                DateTime::parse_from_rfc3339(date)?
-                    .with_timezone(&Local)
-                    .format("%Y-%m-%d %H:%M:%S")
-                    .to_string()
-            };
+            let date = (!date.is_empty())
+                .then(|| DateTime::parse_from_rfc3339(date))
+                .transpose()?;
+            let mut directories = Vec::new();
             let paths = node
                 .descendants()
                 .filter(|n| n.has_tag_name("path"))
-                .map(|p| {
+                .enumerate()
+                .map(|(index, p)| {
+                    if p.attribute("kind") == Some("dir") {
+                        directories.push(index);
+                    }
                     (
                         p.attribute("action").unwrap_or_default().into(),
                         p.text().unwrap_or_default().into(),
@@ -181,8 +301,16 @@ impl Svn {
                     .parse()?,
                 author: child_text(node, "author").into(),
                 message: child_text(node, "msg").into(),
-                date,
+                timestamp: date.map(|dt| dt.timestamp()),
+                date: date
+                    .map(|dt| {
+                        dt.with_timezone(&Local)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_default(),
                 paths,
+                directories,
                 selected: None,
             });
         }
@@ -213,27 +341,14 @@ impl Svn {
         Ok((entries, more))
     }
 
-    pub(super) fn log_diff(&self, rev: u64, change: Option<&Change>) -> Result<Vec<u8>> {
-        const ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
-            .remove(b'/')
-            .remove(b'-')
-            .remove(b'_')
-            .remove(b'.')
-            .remove(b'~');
-        let target = if let Some((action, path, _, _)) = change {
-            ensure!(
-                path.starts_with('/') && !path.split('/').any(|p| p == ".."),
-                t("script.invalidLogPath")
-            );
-            let peg_rev = if action == "D" {
-                rev.checked_sub(1).context(t("script.invalidRevision"))?
-            } else {
-                rev
-            };
-            format!("^{}@{peg_rev}", utf8_percent_encode(path, ESCAPE))
+    pub(super) fn log_diff(&self, rev: u64, change: &Change) -> Result<Vec<u8>> {
+        let (action, path, _, _) = change;
+        let peg_rev = if action == "D" {
+            rev.checked_sub(1).context(t("script.invalidRevision"))?
         } else {
-            ".".into()
+            rev
         };
+        let target = repository_target(path, peg_rev)?;
         self.run(&[
             "diff",
             "--internal-diff",

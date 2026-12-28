@@ -1,5 +1,6 @@
 //! One Winc main process per editor window. Only this loop mutates the working copy.
 mod history;
+mod splitter;
 mod staging;
 mod workspace;
 use crate::svn::{self, Backend, Svn, t};
@@ -38,6 +39,8 @@ fn read(input: &mut impl BufRead) -> Result<Option<Value>> {
 fn send(method: &str, params: Value) -> Result<()> {
     frame(json!({"jsonrpc":"2.0","method":method,"params":params}).to_string())
 }
+// Winc limits the entire encoded showDiff request to 1 MiB.
+const DIFF_LIMIT: usize = 1 << 20;
 fn rpc_body(method: &str, params: Value) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     json!({"jsonrpc":"2.0","method":method,"params":params,"id":NEXT.fetch_add(1,Ordering::Relaxed)}).to_string()
@@ -81,11 +84,22 @@ pub fn run() -> Result<()> {
     let mut page = Sidebar::default();
     loop {
         // A double click opens the file without leaving an unwanted diff behind.
-        let message = if let Some((deadline, _)) = &page.preview {
+        let deadline = page
+            .preview
+            .as_ref()
+            .map(|(at, _)| *at)
+            .into_iter()
+            .chain(page.splitter.deadline())
+            .min();
+        let message = if let Some(deadline) = deadline {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(msg) => msg,
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
+                    if page.splitter.deadline() == Some(deadline) {
+                        page.splitter.expire_hover()?;
+                        continue;
+                    }
                     let (_, row) = page.preview.take().unwrap();
                     if let Err(e) = page.compare(row) {
                         send(
@@ -110,7 +124,12 @@ pub fn run() -> Result<()> {
         if method == "winc/exit" {
             break;
         }
-        match page.event(method, &msg["params"]) {
+        let outcome = if method == "winc/canvasFrame" && msg["params"]["id"] == "history-split" {
+            page.splitter.respond(&msg, page.tab)
+        } else {
+            page.event(method, &msg["params"])
+        };
+        match outcome {
             Ok(false) => continue,
             Ok(true) => {}
             Err(e) => page.error = e.to_string(),
@@ -131,6 +150,7 @@ pub fn run() -> Result<()> {
 struct Sidebar {
     open: bool,
     capped_width: bool,
+    splitter: splitter::Splitter,
     cancel: Arc<AtomicBool>,
     workspace: workspace::Workspace,
     root: PathBuf,
@@ -152,6 +172,7 @@ impl Sidebar {
         *self = Self {
             open: self.open,
             capped_width: self.capped_width,
+            splitter: std::mem::take(&mut self.splitter),
             cancel: self.cancel.clone(),
             limit: self.limit,
             ..Self::default()
@@ -174,6 +195,7 @@ impl Sidebar {
         self.error.clear();
         self.preview = None;
         self.tab = tab;
+        self.splitter.cancel();
         self.stage.cancel();
         if self.backend.is_none() {
             return Ok(());
@@ -237,16 +259,19 @@ impl Sidebar {
                 return Ok(false);
             }
             "winc/pageOpened" | "winc/pageResized" if p["page"] == "svn" => {
-                // Winc reports the content column width, capped at 1200 in wide mode.
+                // Stock Winc caps its centered column at 1200 logical pixels.
                 let capped = p["width"].as_f64().is_some_and(|w| w >= 1200.0);
-                let changed = self.capped_width != capped;
+                let changed = self.splitter.resize(&p["height"]) || self.capped_width != capped;
                 self.capped_width = capped;
                 if method == "winc/pageResized" {
                     return Ok(changed && self.open && matches!(self.tab, 1 | 2));
                 }
                 self.open = true;
             }
-            "winc/pageClosed" => self.open = false,
+            "winc/pageClosed" => {
+                self.open = false;
+                self.splitter.cancel();
+            }
             "winc/action" => {
                 let action = p["action"].as_str().unwrap_or_default();
                 let tab = match action {
@@ -354,7 +379,7 @@ impl Sidebar {
             "sidebar.info",
         ]
         .map(t);
-        // Winc expands grow boxes only at the top level. Keep tab content below the switcher.
+        // Keep scrollable panes below the tab switcher.
         json!({"type":"tabs","id":"tabs","titles":titles,"selected":self.tab,"loading":loading,
             "children":titles.map(|_|json!({"type":"box","children":[]}))})
     }
@@ -392,7 +417,12 @@ impl Sidebar {
             nodes.push(json!({"type":"text","tone":"error","text":self.error}));
         }
         match self.tab {
-            1 | 2 => self.logs[self.tab - 1].nodes(&mut nodes, self.tab == 2, self.capped_width),
+            1 | 2 => self.logs[self.tab - 1].nodes(
+                &mut nodes,
+                self.tab == 2,
+                self.capped_width,
+                &self.splitter,
+            ),
             3 => {
                 nodes.push(line(vec![
                     text(t("info.title")),

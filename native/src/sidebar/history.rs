@@ -1,5 +1,5 @@
 use super::*;
-use crate::svn::Entry;
+use crate::svn::{Entry, FileDiff};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -20,6 +20,58 @@ pub(super) struct History {
     path: Option<usize>,
     first: usize,
     path_start: usize,
+    sizes: Option<String>,
+}
+
+fn spacer(height: usize) -> Value {
+    json!({"type":"svg","width":1,"height":height,"alt":"",
+        "source":r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#})
+}
+
+fn commit_age(seconds: i64, full: &str) -> String {
+    const DAY: i64 = 24 * 3600;
+    if seconds > 30 * DAY {
+        full.to_owned()
+    } else if seconds >= DAY {
+        format!("{}d", seconds / DAY)
+    } else if seconds >= 3600 {
+        format!("{}h", seconds / 3600)
+    } else {
+        format!("{}m", seconds.max(0) / 60)
+    }
+}
+
+fn file_sizes(base: u64, rev: u64, before: Option<u64>, after: Option<u64>) -> String {
+    fn size(n: u64) -> String {
+        if n < 1024 {
+            return format!("{n} B");
+        }
+        let (scale, unit) = if n >= 1 << 30 {
+            (1 << 30, "GiB")
+        } else if n >= 1 << 20 {
+            (1 << 20, "MiB")
+        } else {
+            (1024, "KiB")
+        };
+        format!("{:.2} {unit} ({n} B)", n as f64 / scale as f64)
+    }
+    let side = |n: Option<u64>| n.map(size).unwrap_or_else(|| t("log.absent").to_owned());
+    let old = before.unwrap_or_default();
+    let new = after.unwrap_or_default();
+    let sign = match new.cmp(&old) {
+        std::cmp::Ordering::Less => "-",
+        std::cmp::Ordering::Greater => "+",
+        std::cmp::Ordering::Equal => "",
+    };
+    format!(
+        "{}  r{base}   {}\n{}  r{rev}   {}\n{}  {sign}{}",
+        t("log.before"),
+        side(before),
+        t("log.after"),
+        side(after),
+        t("log.delta"),
+        size(new.abs_diff(old))
+    )
 }
 
 impl History {
@@ -79,6 +131,7 @@ impl History {
     }
 
     fn select(&mut self, rev: Option<u64>) {
+        self.sizes = None;
         let (index, entry) = self
             .visible()
             .enumerate()
@@ -87,6 +140,89 @@ impl History {
         (self.path, self.revision) = (entry.and_then(|e| e.selected), entry.map(|e| e.revision));
         self.first = index / BATCH * BATCH;
         self.path_start = self.path.unwrap_or_default() / BATCH * BATCH;
+    }
+
+    fn path_items(&self, entry: &Entry) -> Vec<Value> {
+        entry
+            .paths
+            .iter()
+            .enumerate()
+            .skip(self.path_start)
+            .take(BATCH)
+            .map(|(i, (action, path, ..))| {
+                let mark = match action.as_str() {
+                    "A" => "added",
+                    "D" => "deleted",
+                    "M" | "R" => "modified",
+                    _ => "",
+                };
+                json!({"id":format!("{}:{i}",entry.revision),"text":path,"file":path,"mark":mark})
+            })
+            .collect()
+    }
+
+    fn loading_path(&self, entry: &Entry, index: usize) -> Result<()> {
+        // Winc only renders progress as a separate node. Split the visible page
+        // around the busy row until the next render restores the original tree.
+        let items = self.path_items(entry);
+        let (before, rest) = items.split_at(index - self.path_start);
+        let (current, after) = rest.split_first().unwrap();
+        let mut current = current.clone();
+        current.as_object_mut().unwrap().remove("mark");
+        let mut rows = Vec::new();
+        if !before.is_empty() {
+            rows.push(json!({"type":"tree","id":"paths-before","items":before}));
+        }
+        rows.push(line(vec![
+            json!({"type":"tree","id":"path-loading","selected":current["id"],"items":[current]}),
+            json!({"type":"progress","id":"compare-loading","kind":"spinner"}),
+        ]));
+        if !after.is_empty() {
+            rows.push(json!({"type":"tree","id":"paths-after","items":after}));
+        }
+        send(
+            "winc/update",
+            json!({"page":"svn","id":"paths","node":{"type":"box","gap":0,"children":rows}}),
+        )
+    }
+
+    fn show_diff(&mut self, root: &std::path::Path, index: usize) -> Result<()> {
+        let rev = self.revision.context(t("script.invalidRevision"))?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.revision == rev)
+            .context(t("script.invalidRevision"))?;
+        self.loading_path(entry, index)?;
+        match entry.file_versions(&Svn::new(root.to_owned()), index, DIFF_LIMIT)? {
+            FileDiff::Sizes {
+                base,
+                before,
+                after,
+            } => {
+                self.sizes = Some(file_sizes(base, rev, before, after));
+                return Ok(());
+            }
+            FileDiff::Patch => {}
+            FileDiff::Text([left, right]) => {
+                let title = format!("r{rev} · {}", entry.paths[index].1);
+                let body = rpc_body(
+                    "winc/showDiff",
+                    json!({
+                        "id":"svn-history", "title":title, "left":left,"right":right
+                    }),
+                );
+                if body.len() <= DIFF_LIMIT {
+                    return frame(body);
+                }
+            }
+        }
+        // Keep the patch view for paths without a usable text pair.
+        let patch = self.backend.as_mut().context(t("log.failed"))?.handle(
+            json!({"op":"diff","revision":rev,"index":index}),
+            &AtomicBool::new(false),
+        )?;
+        show_patch(patch)
     }
 
     pub fn toolbar(&self, nodes: &mut Vec<Value>, file: bool, loading: bool) {
@@ -111,11 +247,20 @@ impl History {
             controls.push(icon("refresh", "panel.refresh", "refresh"));
         }
         nodes.push(line(controls));
+        // Tabs already include a 12 px bottom inset. Avoid the additional
+        // default gap between top-level nodes, also during loading.
+        let header = std::mem::take(nodes);
+        nodes.push(json!({"type":"box","gap":0,"children":header}));
     }
 
-    pub fn nodes(&self, nodes: &mut Vec<Value>, file: bool, capped_width: bool) {
-        // A full-width tree bleeds to the sidebar edges even when Winc centers
-        // the content column. Inset both trees at the cap to keep them aligned.
+    pub fn nodes(
+        &self,
+        nodes: &mut Vec<Value>,
+        file: bool,
+        capped_width: bool,
+        split: &splitter::Splitter,
+    ) {
+        // Only constrain trees when they would escape the centered column.
         let style = capped_width.then_some("flush");
         self.toolbar(nodes, file, false);
         if file && self.target.is_empty() {
@@ -135,6 +280,7 @@ impl History {
                 json!({"id":e.revision.to_string(),"text":label,"detail":e.author})
             })
             .collect();
+        let rows = items.len();
         let mut list = if items.is_empty() {
             vec![text(t("log.empty"))]
         } else {
@@ -148,27 +294,44 @@ impl History {
         if self.more && self.first + BATCH >= total {
             list.push(button("older", "log.older"))
         }
-        nodes.push(
-            json!({"type":"box","id":"commits","style":style,"grow":true,"gap":3,"children":list}),
-        );
         if let Some(e) = self
             .entries
             .iter()
             .find(|e| Some(e.revision) == self.revision)
         {
-            let paths: Vec<_> = e.paths.iter().enumerate().skip(self.path_start).take(BATCH)
-                .map(|(i, (action, path, ..))| {
-                    json!({"id":i.to_string(),"text":format!("{action}  {path}"),"file":path})
-                }).collect();
+            let height = split.top(file);
+            // maxHeight alone would collapse a short list. Fill only its unused
+            // vertical space, leaving tree rows full width and scrollable.
+            let used = rows * 24 + (list.len() - 1) * 31;
+            if height > used + 3 {
+                list.push(spacer(height - used - 3));
+            }
+            let commits = json!({"type":"box","id":"commits","style":style,"maxHeight":height,"gap":3,"children":list});
+            let paths = self.path_items(e);
+            let message = e.message.trim();
+            let age = e
+                .timestamp
+                .map(|ts| commit_age(chrono::Utc::now().timestamp() - ts, &e.date))
+                .unwrap_or_default();
+            let count = e.paths.len().to_string();
             let mut details = vec![
+                text(if message.is_empty() {
+                    t("log.noMessage")
+                } else {
+                    message
+                }),
                 line(vec![
-                    text(&format!("r{}  {}", e.revision, e.author)),
-                    icon("revision-diff", "action.revision-diff", "diff"),
+                    json!({"type":"text","muted":true,"text":age}),
+                    // A compact fixed-width count leaves the rest of the row to the date.
+                    json!({"type":"button","id":"path-count","subtle":true,"disabled":true,
+                        "text":count,"tooltip":t("log.paths").replace("{count}", &count)}),
                 ]),
-                json!({"type":"text","muted":true,"text":e.date}),
-                text(&e.message),
-                text(&t("log.paths").replace("{count}", &paths.len().to_string())),
-                json!({"type":"tree","id":"paths","items":paths,"selected":self.path.map(|i|i.to_string())}),
+                // Winc uses a different left origin for full-width trees. Reserve
+                // one pixel on the right so adding a spinner never changes it.
+                json!({"type":"box","direction":"row","gap":0,"children":[
+                    {"type":"tree","id":"paths","items":paths,"selected":self.path.map(|i|format!("{}:{i}",e.revision))},
+                    spacer(1)
+                ]}),
             ];
             if e.paths.len() > BATCH {
                 details.insert(
@@ -176,17 +339,25 @@ impl History {
                     page_controls("paths", self.path_start, e.paths.len()),
                 );
             }
-            if let Some(i) = self.path
-                && let Some((_, path, src, rev)) = e.paths.get(i)
-            {
-                details.push(text(path));
-                if !src.is_empty() {
-                    details.push(text(&format!("← {src}@{rev}")))
-                }
-                details.push(button("path-diff", "action.diff-selected"));
+            // The card consumes space only inside the lower pane. The divider
+            // and the list above it keep their positions when selection changes.
+            let mut bottom = vec![
+                json!({"type":"box","id":"details","style":style,"grow":true,"gap":4,"children":details}),
+            ];
+            if let Some(summary) = &self.sizes {
+                bottom.push(json!({"type":"box","style":"card","children":[
+                    {"type":"text","id":"file-sizes","text":summary}
+                ]}));
             }
-            nodes.push(json!({"type":"separator","bleed":true}));
-            nodes.push(json!({"type":"box","id":"details","style":style,"grow":true,"gap":4,"children":details}));
+            let lower =
+                json!({"type":"box","id":"history-bottom","grow":true,"gap":4,"children":bottom});
+            // The divider's own hit area provides all the vertical padding.
+            nodes.push(
+                json!({"type":"box","id":"history-panes","grow":true,"gap":0,
+                "children":[commits,split.node(),lower]}),
+            );
+        } else {
+            nodes.push(json!({"type":"box","id":"commits","style":style,"grow":true,"gap":3,"children":list}));
         }
     }
 }
@@ -254,28 +425,72 @@ impl Sidebar {
                 {
                     h.path_start = start;
                     h.path = Some(start);
+                    h.sizes = None;
                 }
             }
             ("winc/change", "revisions") => h.select(value.parse().ok()),
-            ("winc/change", "paths") => h.path = value.parse().ok(),
+            ("winc/change" | "winc/click", "paths") => {
+                // Winc sends a selection change on press and a click with the item ID
+                // on release. Keyboard navigation alone must not load a diff.
+                let clicked = method == "winc/click";
+                let item = if clicked {
+                    p["item"].as_str().unwrap_or_default()
+                } else {
+                    value
+                };
+                let Some((rev, index)) = item
+                    .split_once(':')
+                    .and_then(|(r, i)| Some((r.parse::<u64>().ok()?, i.parse::<usize>().ok()?)))
+                else {
+                    return Ok(false);
+                };
+                if h.revision != Some(rev)
+                    || !(h.path_start..h.path_start + BATCH).contains(&index)
+                    || !h
+                        .entries
+                        .iter()
+                        .any(|e| e.revision == rev && index < e.paths.len())
+                {
+                    return Ok(false);
+                }
+                let changed = h.path != Some(index);
+                if changed {
+                    h.path = Some(index);
+                    h.sizes = None;
+                }
+                if !clicked {
+                    return Ok(changed);
+                }
+                h.show_diff(&self.root, index)?;
+            }
             ("winc/click", "current") => {
                 self.show(2, self.active.clone())?;
-            }
-            ("winc/click", "revision-diff" | "path-diff") => {
-                let rev = h.revision.context(t("script.invalidRevision"))?;
-                let index = if id == "path-diff" {
-                    Some(h.path.context(t("script.invalidLogPath"))?)
-                } else {
-                    None
-                };
-                let patch = h.backend.as_mut().context(t("log.failed"))?.handle(
-                    json!({"op":"diff","revision":rev,"index":index}),
-                    &AtomicBool::new(false),
-                )?;
-                show_patch(patch)?;
             }
             _ => return Ok(false),
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::commit_age;
+
+    #[test]
+    fn commit_age_uses_elapsed_time_through_exactly_thirty_days() {
+        let full = "2026-12-28 09:43:28";
+        for (seconds, display) in [
+            (-1, "0m"),
+            (59, "0m"),
+            (60, "1m"),
+            (3599, "59m"),
+            (3600, "1h"),
+            (86399, "23h"),
+            (86400, "1d"),
+            (30 * 86400, "30d"),
+            (30 * 86400 + 1, full),
+        ] {
+            assert_eq!(commit_age(seconds, full), display);
+        }
     }
 }

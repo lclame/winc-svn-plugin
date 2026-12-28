@@ -76,19 +76,24 @@ fn scoped_process_permissions_and_command_safety() {
     );
     assert_eq!(items(&MANIFEST, "requires").len(), 1);
     assert_eq!(MANIFEST["requires"][0]["program"], "svn");
-    for system in ["linux", "macos", "windows"] {
-        for arch in ["arm64", "x64"] {
-            let binary = &MANIFEST["main"]["binaries"][format!("{system}-{arch}")];
-            let suffix = if system == "macos" { "universal" } else { arch };
-            assert_eq!(
-                binary["url"],
-                format!(
-                    "https://github.com/lizhian/winc-svn-plugin/releases/download/v{version}/winc-svn-ui-{version}-{system}-{suffix}.zip"
-                )
-            );
-            assert!(binary["size"].as_u64().unwrap() > 0);
-            let digest = field(binary, "sha256");
-            assert!(digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()));
+    // Source builds use the locally installed helper until the release archives
+    // are available. A registry manifest must pin all six targets together.
+    if let Some(binaries) = MANIFEST["main"].get("binaries") {
+        assert_eq!(binaries.as_object().unwrap().len(), 6);
+        for system in ["linux", "macos", "windows"] {
+            for arch in ["arm64", "x64"] {
+                let binary = &binaries[format!("{system}-{arch}")];
+                let suffix = if system == "macos" { "universal" } else { arch };
+                assert_eq!(
+                    binary["url"],
+                    format!(
+                        "https://github.com/lizhian/winc-svn-plugin/releases/download/v{version}/winc-svn-ui-{version}-{system}-{suffix}.zip"
+                    )
+                );
+                assert!(binary["size"].as_u64().unwrap() > 0);
+                let digest = field(binary, "sha256");
+                assert!(digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()));
+            }
         }
     }
     let ui = &MANIFEST["contributes"];

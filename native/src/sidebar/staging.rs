@@ -426,9 +426,7 @@ impl Sidebar {
                 } else {
                     json!({"path":full})
                 };
-                // Winc limits the entire encoded showDiff request to 1 MiB.
-                const LIMIT: usize = 1 << 20;
-                if base.len() < LIMIT
+                if base.len() < DIFF_LIMIT
                     && let Ok(text) = std::str::from_utf8(&base)
                     && !text.contains('\0')
                 {
@@ -439,7 +437,7 @@ impl Sidebar {
                             "left":{"text":text,"title":format!("BASE · {path}")},"right":right
                         }),
                     );
-                    if body.len() <= LIMIT {
+                    if body.len() <= DIFF_LIMIT {
                         return frame(body);
                     }
                 }

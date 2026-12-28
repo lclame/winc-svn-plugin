@@ -347,13 +347,7 @@ fn history_selects_the_requested_path_in_a_multi_file_commit() {
     let diff = panel.request(json!({"op":"diff","revision":3,"index":entry["selected"]}));
     let text = diff.as_str().unwrap();
     assert!(text.contains("+file change") && !text.contains("separate change"));
-    assert!(
-        panel
-            .request(json!({"op":"diff","revision":3,"index":null}))
-            .as_str()
-            .unwrap()
-            .contains("+separate change")
-    );
+    panel.reject(json!({"op":"diff","revision":3,"index":null}));
     let older = panel.request(json!({"op":"log","query":"","before":3}));
     assert_eq!(older["entries"][0]["revision"], 2);
     assert_eq!(older["more"], false);
@@ -410,10 +404,63 @@ fn file_history_follows_move_and_deletion_and_rejects_traversal() {
         repo.client()
             .log_diff(
                 4,
-                Some(&("M".into(), "/trunk/../other".into(), "".into(), "".into()))
+                &("M".into(), "/trunk/../other".into(), "".into(), "".into())
             )
             .is_err()
     );
+}
+
+#[test]
+fn history_snapshots_resolve_add_copy_delete_and_patch_fallbacks() {
+    let repo = Repo::new();
+    let name = "copy @#%.txt";
+    repo.svn(&["copy", "--", "other.txt", &format!("{name}@")]);
+    repo.write(name, "copied and edited");
+    repo.svn(&["delete", "other.txt"]);
+    repo.write("new.txt", "new");
+    repo.write("binary.dat", "a\0b");
+    repo.svn(&["mkdir", "folder"]);
+    repo.svn(&["add", "new.txt", "binary.dat"]);
+    repo.svn(&["commit", "-m", "changes"]);
+    let mut panel = repo.backend();
+    let page = panel.request(json!({"op":"log","query":""}));
+    let entry: Entry = serde_json::from_value(page["entries"][0].clone()).unwrap();
+    let svn = repo.client();
+    let versions = |name: &str, limit| {
+        let i = entry
+            .paths
+            .iter()
+            .position(|p| p.1 == format!("/trunk/{name}"))
+            .unwrap();
+        entry.file_versions(&svn, i, limit).unwrap()
+    };
+    let FileDiff::Text([left, right]) = versions(name, 100) else {
+        panic!("expected copy diff")
+    };
+    assert_eq!(left["title"], "r2 · /trunk/other.txt");
+    assert_eq!(left["text"], "base\n");
+    assert_eq!(right["text"], "copied and edited");
+    let FileDiff::Text([left, right]) = versions("new.txt", 100) else {
+        panic!("expected addition")
+    };
+    assert_eq!(left["text"], "");
+    assert_eq!(right["text"], "new");
+    let FileDiff::Text([left, right]) = versions("other.txt", 100) else {
+        panic!("expected deletion")
+    };
+    assert_eq!(left["text"], "base\n");
+    assert_eq!(right["text"], "");
+    assert!(matches!(versions("folder", 100), FileDiff::Patch));
+    assert!(matches!(
+        versions("binary.dat", 100),
+        FileDiff::Sizes {
+            base: 2,
+            before: None,
+            after: Some(3)
+        }
+    ));
+    assert!(matches!(versions("new.txt", 2), FileDiff::Patch));
+    assert!(entry.file_versions(&svn, usize::MAX, 100).is_err());
 }
 
 #[test]

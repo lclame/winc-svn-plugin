@@ -11,7 +11,7 @@ mod windows;
 
 pub use changes::{Row, STAGED, tracked};
 pub use commands::dispatch;
-pub use log::Entry;
+pub use log::{Entry, FileDiff};
 pub use panel::Backend;
 
 use anyhow::{Context, Result, bail, ensure};

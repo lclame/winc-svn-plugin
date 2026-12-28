@@ -53,8 +53,28 @@ impl Host {
     }
 
     fn send(&mut self, method: &str, params: Value) {
-        let data =
-            json!({"jsonrpc":"2.0","method":format!("winc/{method}"),"params":params}).to_string();
+        self.write_message(
+            json!({"jsonrpc":"2.0","method":format!("winc/{method}"),"params":params}),
+        );
+    }
+
+    fn splitter_frame(&mut self, initial: bool, events: Value) -> Value {
+        self.write_message(
+            json!({"jsonrpc":"2.0","id":99,"method":"winc/canvasFrame","params":{
+                "id":"history-split","page":"svn","tab":7,"width":552,"height":192,"scale":2,
+                "format":"rgbaBase64","initial":initial,"events":events
+            }}),
+        );
+        let msg = self
+            .out
+            .recv_timeout(std::time::Duration::from_secs(4))
+            .unwrap();
+        assert_eq!(msg["id"], 99, "{msg}");
+        msg["result"].clone()
+    }
+
+    fn write_message(&mut self, msg: Value) {
+        let data = msg.to_string();
         write!(
             self.child.stdin.as_mut().unwrap(),
             "Content-Length: {}\r\n\r\n{}",
@@ -87,9 +107,9 @@ impl Host {
 
     fn render(&mut self) -> Value {
         let nodes = self.next_render();
-        if nodes[0]["loading"] == true {
+        if node(&nodes, "tabs").is_some_and(|tabs| tabs["loading"] == true) {
             let ready = self.next_render();
-            assert_ne!(ready[0]["loading"], true);
+            assert_ne!(node(&ready, "tabs").unwrap()["loading"], true);
             return ready;
         }
         nodes
@@ -122,7 +142,7 @@ fn opens_in_the_host_workspace() {
     let mut host = Host::start(&repo);
     let nodes = host.render();
     assert_eq!(
-        nodes[0]["titles"],
+        node(&nodes, "tabs").unwrap()["titles"],
         json!(["Changes", "Log", "History", "Info"])
     );
     assert!(nodes.to_string().contains(FILE), "{nodes}");
@@ -143,6 +163,21 @@ impl Host {
     fn change(&mut self, id: &str, value: Value) -> Value {
         self.send("change",json!({"page":"svn","tab":7,"id":id,"property":if id=="tabs" {"selected"} else {"value"},"value":value}));
         self.render()
+    }
+    fn click_path(&mut self, item: &Value) {
+        self.send("click", json!({"page":"svn","id":"paths","item":item}));
+    }
+    fn expect_path_spinner(&mut self, item: &Value) {
+        let msg = self.next_page_message();
+        assert_eq!(msg["method"], "winc/update");
+        assert_eq!(msg["params"]["id"], "paths");
+        let rows = msg["params"]["node"]["children"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["direction"] == "row").unwrap();
+        assert_eq!(row["children"][0]["selected"], *item);
+        assert_eq!(row["children"][0]["items"].as_array().unwrap().len(), 1);
+        assert!(row["children"][0]["items"][0].get("mark").is_none());
+        assert_eq!(row["children"][1]["kind"], "spinner");
+        assert_eq!(msg.to_string().matches("spinner").count(), 1);
     }
     fn click(&mut self, id: &str) -> Value {
         self.send("click", json!({"page":"svn","tab":7,"id":id}));
@@ -207,7 +242,7 @@ fn tabs_keep_draft_search_and_separate_file_history() {
     host.send("input", json!({"page":"svn","id":"message","value":"草稿"}));
     host.render();
     let log = host.change("tabs", json!(1));
-    assert_eq!(log[0]["selected"], 1);
+    assert_eq!(node(&log, "tabs").unwrap()["selected"], 1);
     assert!(log.to_string().contains("only other"));
     host.send("submit", json!({"page":"svn","id":"query","value":"r2"}));
     assert!(host.render().to_string().contains("initial"));
@@ -216,7 +251,7 @@ fn tabs_keep_draft_search_and_separate_file_history() {
         json!({"action":"history","context":{"path":repo.wc.join(FILE)}}),
     );
     let history = host.render();
-    assert_eq!(history[0]["selected"], 2);
+    assert_eq!(node(&history, "tabs").unwrap()["selected"], 2);
     assert!(history.to_string().contains("initial"));
     assert!(!history.to_string().contains("only other"));
     let info = host.change("tabs", json!(3));
@@ -348,6 +383,7 @@ fn packaged_entry_speaks_the_sidebar_protocol() {
         serde_json::from_slice(&std::fs::read(dir.join("plugin.json")).unwrap()).unwrap();
     let relative = format!("bin/winc-svn-ui{}", std::env::consts::EXE_SUFFIX);
     let exe = format!("${{plugin:dir}}/{relative}");
+    assert_eq!(m["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(m["main"]["command"], format!("{exe} svn sidebar"));
     assert!(m["main"].get("binaries").is_none());
     assert!(!m.to_string().contains(".winc-bin/"));
@@ -523,7 +559,9 @@ fn long_revision_lists_paths_in_reachable_batches() {
     host.render();
     let first = host.change("tabs", json!(1));
     assert!(node(&first, "next-paths").is_some());
+    assert_eq!(node(&first, "path-count").unwrap()["text"], "261");
     let last = host.click("next-paths");
+    assert_eq!(node(&last, "path-count").unwrap()["text"], "261");
     assert!(
         node(&last, "paths")
             .unwrap()
@@ -540,13 +578,13 @@ fn tab_switch_and_refresh_show_progress_until_success_or_error() {
     let check = |host: &mut Host, tab: usize, label: &str, method: &str, params: Value| {
         host.send(method, params);
         let loading = host.next_render();
-        assert_eq!(loading[0]["selected"], tab);
-        assert_eq!(loading[0]["loading"], true);
+        assert_eq!(node(&loading, "tabs").unwrap()["selected"], tab);
+        assert_eq!(node(&loading, "tabs").unwrap()["loading"], true);
         assert_eq!(node(&loading, "loading").unwrap()["kind"], "spinner");
         assert!(loading.to_string().contains(label));
         let done = host.next_render();
-        assert_eq!(done[0]["selected"], tab);
-        assert_ne!(done[0]["loading"], true);
+        assert_eq!(node(&done, "tabs").unwrap()["selected"], tab);
+        assert_ne!(node(&done, "tabs").unwrap()["loading"], true);
         assert!(node(&done, "loading").is_none());
         done
     };
@@ -688,27 +726,69 @@ fn clipped_history_rows_use_winc_native_hover_text() {
     assert!(path["text"].as_str().unwrap().ends_with(&name));
     let selected = host.change("paths", path["id"].clone());
     assert_eq!(node(&selected, "paths").unwrap()["selected"], path["id"]);
-    assert!(node(&selected, "path-diff").is_some());
+    for id in ["path-diff", "selected-diff", "revision-diff"] {
+        assert!(node(&selected, id).is_none());
+    }
+    assert_eq!(path["mark"], "added");
+    assert_eq!(path["text"], path["file"]);
+    assert_eq!(
+        node(&selected, "details")
+            .unwrap()
+            .to_string()
+            .matches(&name)
+            .count(),
+        2
+    ); // tree text and file icon only
 }
 
 #[test]
-fn wide_sidebar_keeps_log_trees_in_the_content_column() {
+fn sidebar_uses_native_margins_and_only_contains_trees_at_the_width_cap() {
     let repo = Repo::new();
     let mut host = Host::start(&repo);
     host.render();
-    host.send("change", json!({"page":"svn","id":"tabs","value":1}));
-    for _ in 0..2 {
-        let frame = host.next_page_message();
-        assert_eq!(frame["params"]["width"], "wide");
-    }
-    for (width, inset) in [(1200, true), (300, false)] {
-        host.send("pageResized", json!({"page":"svn","width":width}));
-        let nodes = host.next_render();
+    let initial = host.change("tabs", json!(1));
+    let check = |nodes: &Value, capped: bool| {
+        let header = &nodes[0];
+        assert_eq!(header["gap"], 0);
+        assert_eq!(header["children"][0]["type"], "tabs");
+        assert_eq!(header["children"][1]["children"][0]["id"], "query");
+        let split = &nodes[1];
+        assert_eq!(split["gap"], 0);
+        assert_eq!(split["children"][0]["id"], "commits");
+        assert_eq!(split["children"][1]["maxHeight"], 12);
+        assert_eq!(split["children"][2]["id"], "history-bottom");
         for id in ["commits", "details"] {
-            assert_eq!(node(&nodes, id).unwrap()["style"] == "flush", inset);
+            let pane = node(nodes, id).unwrap();
+            if id == "commits" {
+                assert!(pane["maxHeight"].is_number());
+            } else {
+                assert_eq!(pane["grow"], true);
+            }
+            assert_eq!(pane["style"] == "flush", capped);
         }
-        assert!(node(&nodes, "revisions").is_some());
+        assert_eq!(
+            node(nodes, "revisions").unwrap()["selected"],
+            node(&initial, "revisions").unwrap()["selected"]
+        );
+    };
+    check(&initial, false);
+    for width in [527, 601, 1199, 1200, 700] {
+        host.send("pageResized", json!({"page":"svn","width":width}));
     }
+    check(&host.next_render(), true);
+    check(&host.next_render(), false);
+    host.send("click", json!({"page":"svn","id":"refresh"}));
+    let loading = host.next_page_message();
+    assert_eq!(loading["params"]["width"], "wide");
+    assert_eq!(
+        loading["params"]["nodes"][0]["children"][0]["loading"],
+        true
+    );
+    assert_eq!(
+        loading["params"]["nodes"][0]["children"][1]["children"][0]["id"],
+        "query"
+    );
+    check(&host.next_render(), false);
 }
 
 #[test]
@@ -733,4 +813,244 @@ fn older_failure_keeps_entries_and_allows_retry() {
     let retried = host.next_render();
     assert!(retried.to_string().contains("r1  init"));
     assert!(!retried.to_string().contains("\"tone\":\"error\""));
+}
+
+#[test]
+fn log_and_history_compare_committed_snapshots_in_the_editor() {
+    let repo = Repo::new();
+    repo.write(FILE, "committed\n");
+    repo.svn(&["commit", "-m", "edit"]);
+    repo.write(FILE, "local only\n");
+    let mut host = Host::start(&repo);
+    host.render();
+    host.send("activeEditorChanged", json!({"path":repo.wc.join(FILE)}));
+    for tab in [1, 2] {
+        let view = host.change("tabs", json!(tab));
+        let path = &node(&view, "paths").unwrap()["items"][0];
+        let details = &node(&view, "details").unwrap()["children"];
+        assert_eq!(details[0]["text"], "edit");
+        assert_eq!(details[1]["direction"], "row");
+        let meta = &details[1]["children"];
+        assert_eq!(meta[0]["text"], "0m");
+        assert_eq!(meta[1]["text"], "1");
+        // Both the tree and its loading replacement stay in the same column.
+        assert_eq!(details[2]["direction"], "row");
+        assert_eq!(details[2]["gap"], 0);
+        assert_eq!(details[2]["children"][0]["id"], "paths");
+        assert_eq!(details[2]["children"][1]["width"], 1);
+        assert_eq!(path["mark"], "modified");
+        assert_eq!(path["text"], path["file"]);
+        if tab == 1 {
+            host.change("paths", path["id"].clone());
+        } else {
+            assert_eq!(node(&view, "paths").unwrap()["selected"], path["id"]);
+        }
+        host.click_path(&path["id"]);
+        host.expect_path_spinner(&path["id"]);
+        let msg = host
+            .out
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(msg["method"], "winc/showDiff", "{msg}");
+        let diff = &msg["params"];
+        assert_eq!(diff["left"]["text"], "一\n二\n三\n四\n");
+        assert_eq!(diff["right"]["text"], "committed\n");
+        for (side, rev) in [("left", "r2"), ("right", "r3")] {
+            assert!(diff[side]["title"].as_str().unwrap().contains(rev));
+            assert!(diff[side].get("path").is_none());
+        }
+        let restored = host.render();
+        assert_eq!(node(&restored, "paths").unwrap()["items"][0], *path);
+        assert!(!restored.to_string().contains("spinner"));
+    }
+}
+
+#[test]
+fn binary_history_shows_repository_sizes_and_clears_when_selection_changes() {
+    let repo = Repo::new();
+    repo.write("report.pdf", "%PDF-1.7\n");
+    repo.svn(&["add", "report.pdf"]);
+    repo.svn(&["commit", "-m", "add"]);
+    repo.write("report.pdf", "%PDF-1.7\n12345");
+    repo.write("other.txt", "changed");
+    repo.svn(&["commit", "-m", "modify"]);
+    repo.write("report.pdf", "uncommitted");
+    let mut host = Host::start(&repo);
+    host.render();
+    let log = host.change("tabs", json!(1));
+    let paths = &node(&log, "paths").unwrap()["items"];
+    let id = |name: &str| {
+        paths
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["file"].as_str().unwrap().ends_with(name))
+            .unwrap()["id"]
+            .clone()
+    };
+    // Stale clicks and keyboard selection changes must not load a diff.
+    host.click_path(&json!("3:0"));
+    let selected = host.change("paths", id("other.txt"));
+    assert!(node(&selected, "file-sizes").is_none());
+    host.change("paths", id("report.pdf"));
+    host.click_path(&id("report.pdf"));
+    host.expect_path_spinner(&id("report.pdf"));
+    let msg = host
+        .out
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(msg["method"], "winc/render");
+    let lower = node(&msg["params"]["nodes"], "history-bottom").unwrap();
+    assert_eq!(lower["id"], "history-bottom");
+    assert_eq!(lower["grow"], true);
+    let footer = lower["children"].as_array().unwrap().last().unwrap();
+    assert_eq!(footer["style"], "card");
+    assert_eq!(lower["children"][0]["id"], "details");
+    assert_eq!(lower["children"][0]["grow"], true);
+    assert_eq!(
+        node(&msg["params"]["nodes"], "commits"),
+        node(&log, "commits")
+    );
+    let summary = node(&footer["children"], "file-sizes").unwrap()["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        summary.contains("r3") && summary.contains("9 B"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("r4") && summary.contains("14 B") && summary.contains("+5 B"),
+        "{summary}"
+    );
+    let other = host.change("paths", id("other.txt"));
+    assert!(node(&other, "file-sizes").is_none());
+
+    repo.svn(&["delete", "--force", "report.pdf"]);
+    repo.svn(&["commit", "-m", "remove"]);
+    let refreshed = host.click("refresh");
+    let removed = &node(&refreshed, "paths").unwrap()["items"][0];
+    assert_eq!(removed["mark"], "deleted");
+    assert_eq!(removed["text"], removed["file"]);
+    host.change("paths", removed["id"].clone());
+    host.click_path(&removed["id"]);
+    host.expect_path_spinner(&removed["id"]);
+    let deleted = host.render();
+    let summary = node(&deleted, "file-sizes").unwrap()["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        summary.contains("r5") && summary.contains("Not present") && summary.contains("-14 B"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn failed_comparison_clears_only_the_busy_row_and_keeps_selection() {
+    let repo = Repo::new();
+    let mut host = Host::start(&repo);
+    host.render();
+    let log = host.change("tabs", json!(1));
+    let item = &node(&log, "paths").unwrap()["items"][0]["id"];
+    host.change("paths", item.clone());
+    std::fs::rename(repo.wc.join(".svn"), repo.wc.join(".backup")).unwrap();
+    host.click_path(item);
+    host.expect_path_spinner(item);
+    let failed = host.next_render();
+    assert_eq!(node(&failed, "paths").unwrap()["selected"], *item);
+    assert!(failed.to_string().contains("\"tone\":\"error\""));
+    assert!(!failed.to_string().contains("spinner"));
+}
+
+#[test]
+fn drag_log_splitter_resizes_without_reloading_and_preserves_selection() {
+    let repo = Repo::new();
+    let mut host = Host::start(&repo);
+    host.render();
+    let log = host.change("tabs", json!(1));
+    assert_eq!(node(&log, "history-split").unwrap()["type"], "canvas");
+    let top = |view: &Value| {
+        node(view, "commits").unwrap()["maxHeight"]
+            .as_u64()
+            .unwrap()
+    };
+    let initial = host.splitter_frame(true, json!([]));
+    assert!(initial["data"].as_str().unwrap().len() > 16);
+    let result = host.splitter_frame(
+        false,
+        json!([
+            {"type":"down","button":"left","y":6},
+            {"type":"move","y":36,"buttons":["left"]},
+            {"type":"up","button":"left","y":46}
+        ]),
+    );
+    assert_eq!(result["unchanged"], true);
+    let resized = host.next_render();
+    assert_eq!(top(&resized), top(&log) + 40);
+    assert_eq!(node(&resized, "revisions"), node(&log, "revisions"));
+    assert_eq!(node(&resized, "details"), node(&log, "details"));
+    host.splitter_frame(false, json!([{"type":"key","key":"ArrowUp"}]));
+    assert_eq!(top(&host.next_render()), top(&resized) - 12);
+    host.splitter_frame(
+        false,
+        json!([{"type":"down","button":"left","clicks":2,"y":6}]),
+    );
+    assert_eq!(top(&host.next_render()), top(&log));
+    host.send(
+        "pageResized",
+        json!({"page":"svn","height":450,"width":276}),
+    );
+    let smaller = host.next_render();
+    assert!(top(&smaller) < top(&resized));
+    host.splitter_frame(
+        false,
+        json!([{"type":"down","button":"left","y":5},{"type":"up","button":"left","y":-1000}]),
+    );
+    let minimum = host.next_render();
+    assert!(top(&minimum) >= 48 && top(&minimum) < top(&smaller));
+}
+
+#[test]
+fn splitter_highlights_on_hover_and_drag_without_reloading() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let repo = Repo::new();
+    let mut host = Host::start(&repo);
+    host.render();
+    let log = host.change("tabs", json!(1));
+    assert_eq!(node(&log, "history-split").unwrap()["hover"], true);
+    let idle = host.splitter_frame(true, json!([]));
+    let active = host.splitter_frame(false, json!([{"type":"move","buttons":[],"y":6}]));
+    let pixel = |frame: &Value| {
+        let data = STANDARD.decode(frame["data"].as_str().unwrap()).unwrap();
+        let width = frame["width"].as_u64().unwrap() as usize;
+        let row = &data[6 * width * 4..7 * width * 4];
+        assert_eq!(width, 1);
+        assert_eq!(
+            data.as_chunks::<4>().0.iter().filter(|p| p[3] != 0).count(),
+            8
+        );
+        row[..4].to_vec()
+    };
+    let idle_color = pixel(&idle);
+    let blue = pixel(&active);
+    assert!(blue[2] > blue[0] && blue[3] > idle_color[3]);
+    let redraw = host
+        .out
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(redraw["method"], "winc/redrawCanvas");
+    assert_eq!(redraw["params"]["id"], "history-split");
+    assert_eq!(host.splitter_frame(false, json!([])), idle);
+    assert_eq!(
+        host.splitter_frame(false, json!([{"type":"down","button":"left","y":5}])),
+        active
+    );
+    assert_eq!(
+        host.splitter_frame(false, json!([{"type":"move","buttons":["left"],"y":25}]))["unchanged"],
+        true
+    );
+    host.next_render();
+    assert_eq!(
+        host.splitter_frame(false, json!([{"type":"up","button":"left","y":5}])),
+        idle
+    );
 }

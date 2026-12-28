@@ -3,44 +3,12 @@
   "manifestVersion": 1,
   "type": "code",
   "main": {
-    "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui svn sidebar",
-    "binaries": {
-      "linux-arm64": {
-        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-linux-arm64.zip",
-        "sha256": "18e2491d800631fb695c11a24464f84e0dd79899053f81f7d374e8ffa4da3d61",
-        "size": 603923
-      },
-      "linux-x64": {
-        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-linux-x64.zip",
-        "sha256": "502453750655478959b88ca21e4945ff8f67d5ceaa969dbb5350772aba054f47",
-        "size": 637211
-      },
-      "windows-arm64": {
-        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-windows-arm64.zip",
-        "sha256": "7acb5e9050e2b80619c62d911ea67aa16d4e4e4028d44cf69d7a5c81dbb9d5b2",
-        "size": 510451
-      },
-      "windows-x64": {
-        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-windows-x64.zip",
-        "sha256": "b8968c3b74ebfdd335894bb19c3c7f689bb2fb242a01acbd74934b35285f5b45",
-        "size": 535427
-      },
-      "macos-arm64": {
-        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-macos-universal.zip",
-        "sha256": "ab38b202be55338d73018abc742b7d15ea47b130ce3ff4e44a36f558798f9e27",
-        "size": 1214979
-      },
-      "macos-x64": {
-        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-macos-universal.zip",
-        "sha256": "ab38b202be55338d73018abc742b7d15ea47b130ce3ff4e44a36f558798f9e27",
-        "size": 1214979
-      }
-    }
+    "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui svn sidebar"
   },
   "id": "lizhian.svn",
   "name": "SVN",
   "description": "%plugin.description%",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "winc": ">=0.4.0",
   "license": "LicenseRef-MITNC-1.0",
   "permissions": [
@@ -601,20 +569,6 @@
         "output": "newDocument",
         "when": {"projectFiles": [".svn"], "remote": false}
       },
-      {
-        "id": "revision-diff",
-        "title": "%cmd.revision-diff%",
-        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
-        "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
-        "args": ["svn", "revision-diff", "${input:revision}"],
-        "shell": false,
-        "cwd": "${project:root}",
-        "save": "none",
-        "in": "background",
-        "output": {"to": "newDocument", "language": "diff"},
-        "when": {"projectFiles": [".svn"], "remote": false}
-      },
-
       {
         "id": "history-text",
         "title": "%cmd.history-text%",

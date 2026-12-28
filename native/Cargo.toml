@@ -1,12 +1,13 @@
 [package]
 name = "winc-svn-ui"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 publish = false
 license-file = "../LICENSE"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 percent-encoding = "2"
 roxmltree = "0.21"

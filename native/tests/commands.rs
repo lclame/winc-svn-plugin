@@ -451,12 +451,10 @@ fn text_history_blame_diff_and_keep_local_delete() {
         repo.invoke("revision", &[("revision", "2")])
             .contains("initial")
     );
-    for rev in ["2", "HEAD"] {
-        assert!(
-            repo.invoke("revision-diff", &[("revision", rev)])
-                .contains("+一")
-        );
-    }
+    assert!(
+        repo.invoke("revision", &[("revision", "HEAD")])
+            .contains("initial")
+    );
     assert!(repo.invoke("file-info", &[]).contains(FILE));
     repo.invoke("revert", &[]);
     assert!(repo.invoke("status", &[]).is_empty());

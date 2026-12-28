@@ -13,7 +13,7 @@ pub fn dispatch(svn: &Svn, args: &[&str]) -> Result<Vec<u8>> {
     match args {
         ["changes" | "scopes"] => svn.choices(args[0] == "scopes"),
         ["revisions", limit] => svn.revisions(limit.parse()?),
-        ["revision" | "revision-diff", revision] => {
+        ["revision", revision] => {
             ensure!(
                 *revision == "HEAD"
                     || (!revision.is_empty() && revision.bytes().all(|c| c.is_ascii_digit())),
@@ -24,14 +24,7 @@ pub fn dispatch(svn: &Svn, args: &[&str]) -> Result<Vec<u8>> {
             } else {
                 revision
             };
-            let mut cmd = vec!["log"];
-            if args[0] == "revision-diff" {
-                cmd.extend(["--diff", "--internal-diff"]);
-            } else {
-                cmd.push("--verbose");
-            }
-            cmd.extend(["--limit", "1", "-r", range, "--", "."]);
-            svn.run(&cmd)
+            svn.run(&["log", "--verbose", "--limit", "1", "-r", range, "--", "."])
         }
         ["checkout", url, parent, name] => svn.checkout(url, Path::new(parent), name),
         ["branch", destination, message] => svn.branch(destination, message),
