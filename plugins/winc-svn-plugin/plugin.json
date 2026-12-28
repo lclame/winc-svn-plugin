@@ -2,7 +2,41 @@
   "$schema": "https://winc.si/schema/plugin.schema.json",
   "manifestVersion": 1,
   "type": "code",
-  "main": {"command": "winc-svn-ui svn sidebar"},
+  "main": {
+    "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui svn sidebar",
+    "binaries": {
+      "linux-arm64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-linux-arm64.zip",
+        "sha256": "18e2491d800631fb695c11a24464f84e0dd79899053f81f7d374e8ffa4da3d61",
+        "size": 603923
+      },
+      "linux-x64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-linux-x64.zip",
+        "sha256": "502453750655478959b88ca21e4945ff8f67d5ceaa969dbb5350772aba054f47",
+        "size": 637211
+      },
+      "windows-arm64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-windows-arm64.zip",
+        "sha256": "7acb5e9050e2b80619c62d911ea67aa16d4e4e4028d44cf69d7a5c81dbb9d5b2",
+        "size": 510451
+      },
+      "windows-x64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-windows-x64.zip",
+        "sha256": "b8968c3b74ebfdd335894bb19c3c7f689bb2fb242a01acbd74934b35285f5b45",
+        "size": 535427
+      },
+      "macos-arm64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-macos-universal.zip",
+        "sha256": "ab38b202be55338d73018abc742b7d15ea47b130ce3ff4e44a36f558798f9e27",
+        "size": 1214979
+      },
+      "macos-x64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.4.0/winc-svn-ui-1.4.0-macos-universal.zip",
+        "sha256": "ab38b202be55338d73018abc742b7d15ea47b130ce3ff4e44a36f558798f9e27",
+        "size": 1214979
+      }
+    }
+  },
   "id": "lizhian.svn",
   "name": "SVN",
   "description": "%plugin.description%",
@@ -10,13 +44,12 @@
   "winc": ">=0.4.0",
   "license": "LicenseRef-MITNC-1.0",
   "permissions": [
-    {"kind": "process", "command": "winc-svn-ui", "args": ["svn"]},
+    {"kind": "process", "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui", "args": ["svn"]},
     {"kind": "process", "command": "svn"},
     "file"
   ],
   "requires": [
-    {"program": "svn", "message": "%requires.svn%", "url": "https://subversion.apache.org/packages.html"},
-    {"program": "winc-svn-ui", "message": "%requires.ui%", "url": "https://github.com/lizhian/winc-svn-plugin/releases/tag/v1.4.0"}
+    {"program": "svn", "message": "%requires.svn%", "url": "https://subversion.apache.org/packages.html"}
   ],
   "contributes": {
     "pages": [{"id": "svn", "title": "SVN", "where": "sidebar", "icon": "svn.svg"}],
@@ -58,7 +91,7 @@
         "discover": {
           "auto": "select",
           "command": {
-            "command": "winc-svn-ui",
+            "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
             "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
             "args": ["svn", "changes"],
             "shell": false,
@@ -79,7 +112,7 @@
         "discover": {
           "auto": "staged",
           "command": {
-            "command": "winc-svn-ui",
+            "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
             "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
             "args": ["svn", "scopes"],
             "shell": false,
@@ -105,7 +138,7 @@
         "discover": {
           "auto": "HEAD",
           "command": {
-            "command": "winc-svn-ui",
+            "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
             "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
             "args": ["svn", "revisions", "${setting:logLimit}"],
             "shell": false,
@@ -246,7 +279,7 @@
       {
         "id": "checkout",
         "title": "%cmd.checkout%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": [
           "svn",
@@ -290,7 +323,7 @@
       {
         "id": "compare",
         "title": "%cmd.compare%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "compare", "${file:path}", "BASE"],
         "shell": false,
@@ -304,7 +337,7 @@
       {
         "id": "compare-prev",
         "title": "%cmd.compare-prev%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "compare", "${file:path}", "PREV"],
         "shell": false,
@@ -318,7 +351,7 @@
       {
         "id": "compare-revision",
         "title": "%cmd.compare-revision%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "compare", "${file:path}", "${input:number}"],
         "shell": false,
@@ -332,7 +365,7 @@
       {
         "id": "open-selected",
         "title": "%cmd.open-selected%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "selected-open", "${input:changed}"],
         "shell": false,
@@ -346,7 +379,7 @@
       {
         "id": "diff-selected",
         "title": "%cmd.diff-selected%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "selected-compare", "${input:changed}", "BASE"],
         "shell": false,
@@ -360,7 +393,7 @@
       {
         "id": "stage-selected",
         "title": "%cmd.stage-selected%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "selected-stage", "${input:changed}"],
         "shell": false,
@@ -373,7 +406,7 @@
       {
         "id": "unstage-selected",
         "title": "%cmd.unstage-selected%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "selected-unstage", "${input:changed}"],
         "shell": false,
@@ -386,7 +419,7 @@
       {
         "id": "stage",
         "title": "%cmd.stage%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "stage", "${file:path}"],
         "shell": false,
@@ -399,7 +432,7 @@
       {
         "id": "stage-all",
         "title": "%cmd.stage-all%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "stage-all"],
         "shell": false,
@@ -412,7 +445,7 @@
       {
         "id": "unstage",
         "title": "%cmd.unstage%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "unstage", "${file:path}"],
         "shell": false,
@@ -437,7 +470,7 @@
       {
         "id": "preview",
         "title": "%cmd.preview%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "preview", "${input:scope}"],
         "shell": false,
@@ -450,7 +483,7 @@
       {
         "id": "commit",
         "title": "%cmd.commit%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "commit", "${input:scope}", "${input:message}"],
         "shell": false,
@@ -489,7 +522,7 @@
       {
         "id": "revert-selected",
         "title": "%cmd.revert-selected%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "selected-revert", "${input:changed}"],
         "shell": false,
@@ -503,7 +536,7 @@
       {
         "id": "revert",
         "title": "%cmd.revert%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "revert", "${file:path}"],
         "shell": false,
@@ -517,7 +550,7 @@
       {
         "id": "rollback",
         "title": "%cmd.rollback%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "rollback", "${file:path}", "${file:line}"],
         "shell": false,
@@ -558,7 +591,7 @@
       {
         "id": "revision",
         "title": "%cmd.revision%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "revision", "${input:revision}"],
         "shell": false,
@@ -571,7 +604,7 @@
       {
         "id": "revision-diff",
         "title": "%cmd.revision-diff%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "revision-diff", "${input:revision}"],
         "shell": false,
@@ -643,7 +676,7 @@
       {
         "id": "merge",
         "title": "%cmd.merge%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "merge", "${file:path}"],
         "shell": false,
@@ -657,7 +690,7 @@
       {
         "id": "resolve",
         "title": "%cmd.resolve%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "resolve", "${file:path}"],
         "shell": false,
@@ -683,7 +716,7 @@
       {
         "id": "create-branch",
         "title": "%cmd.create-branch%",
-        "command": "winc-svn-ui",
+        "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui",
         "env": {"SVN_PLUGIN_LANGUAGE": "${setting:messageLanguage}"},
         "args": ["svn", "branch", "${input:branch}", "${input:message}"],
         "shell": false,

@@ -63,20 +63,34 @@ fn translations_and_ui_references() {
 
 #[test]
 fn scoped_process_permissions_and_command_safety() {
-    assert_eq!(MANIFEST["version"], env!("CARGO_PKG_VERSION"));
+    let helper = "${plugin:dir}/.winc-bin/bin/winc-svn-ui";
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(MANIFEST["version"], version);
     assert_eq!(
         MANIFEST["permissions"],
         json!([
-            {"kind":"process","command":"winc-svn-ui","args":["svn"]},
+            {"kind":"process","command":helper,"args":["svn"]},
             {"kind":"process","command":"svn"},
             "file"
         ])
     );
-    assert_eq!(MANIFEST["requires"][1]["program"], "winc-svn-ui");
-    assert!(
-        field(&MANIFEST["requires"][1], "url")
-            .ends_with(&format!("/releases/tag/v{}", env!("CARGO_PKG_VERSION")))
-    );
+    assert_eq!(items(&MANIFEST, "requires").len(), 1);
+    assert_eq!(MANIFEST["requires"][0]["program"], "svn");
+    for system in ["linux", "macos", "windows"] {
+        for arch in ["arm64", "x64"] {
+            let binary = &MANIFEST["main"]["binaries"][format!("{system}-{arch}")];
+            let suffix = if system == "macos" { "universal" } else { arch };
+            assert_eq!(
+                binary["url"],
+                format!(
+                    "https://github.com/lizhian/winc-svn-plugin/releases/download/v{version}/winc-svn-ui-{version}-{system}-{suffix}.zip"
+                )
+            );
+            assert!(binary["size"].as_u64().unwrap() > 0);
+            let digest = field(binary, "sha256");
+            assert!(digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
     let ui = &MANIFEST["contributes"];
     let commands = items(ui, "commands");
     let find = |id: &str| commands.iter().find(|v| v["id"] == id).unwrap();
@@ -88,7 +102,7 @@ fn scoped_process_permissions_and_command_safety() {
     for cmd in commands.iter().chain(discover) {
         assert_eq!(cmd["shell"], false);
         assert!(!items(cmd, "args").contains(&json!("--force")));
-        if cmd["command"] == "winc-svn-ui" {
+        if cmd["command"] == helper {
             assert_eq!(cmd["args"][0], "svn");
             assert_eq!(
                 cmd["env"]["SVN_PLUGIN_LANGUAGE"],
@@ -124,7 +138,7 @@ fn scoped_process_permissions_and_command_safety() {
     );
     assert_eq!(MANIFEST["winc"], ">=0.4.0");
     assert_eq!(MANIFEST["type"], "code");
-    assert_eq!(MANIFEST["main"]["command"], "winc-svn-ui svn sidebar");
+    assert_eq!(MANIFEST["main"]["command"], format!("{helper} svn sidebar"));
     assert_eq!(items(ui, "pages").len(), 1);
     assert_eq!(ui["pages"][0]["where"], "sidebar");
     assert_eq!(ui["pages"][0]["id"], "svn");

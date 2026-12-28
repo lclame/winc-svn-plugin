@@ -12,7 +12,7 @@ Use Winc 0.4.0 or newer and the Subversion CLI (1.14 or newer recommended).
 
 Verify `svn --version --quiet` and `winc --version` in Winc's terminal. Opening files from the picker and native two-way and three-way views require the Winc CLI.
 
-Download the platform ZIP from [Releases](https://github.com/lizhian/winc-svn-plugin/releases). Save drafts from old windows before upgrading. Enable Plugins and Terminal, use Settings → Plugins → Add Plugin to install the ZIP, and review the permissions. The ZIP includes the native executable. When loading source directly, install the matching `winc-svn-ui` (1.4.0) on PATH.
+Download the platform ZIP from [Releases](https://github.com/lizhian/winc-svn-plugin/releases). Save drafts from old windows before upgrading. Enable Plugins and Terminal, use Settings → Plugins → Add Plugin to install the ZIP, and review the permissions. Choose `winc-svn-plugin-*.zip` for manual installation. It includes the native executable. Registry and Git installs download and verify the matching `winc-svn-ui-*.zip` automatically. Use manual installation on Winc 0.4.0, whose marketplace does not list community code plugins.
 
 The plugin runs `svn` and `winc-svn-ui svn …` and uses workspace file access to watch changes, identify the current file and display diffs. Drafts and filters live in memory. SVN handles authentication and contacts the selected repository. The plugin sends no workspace data to other services. Settings include language, log page size and Git shortcuts.
 

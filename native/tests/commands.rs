@@ -36,7 +36,7 @@ impl Repo {
         let spec = entry(id);
         let mut command = Command::new(match spec["command"].as_str().unwrap() {
             "svn" => "svn",
-            "winc-svn-ui" => env!("CARGO_BIN_EXE_winc-svn-ui"),
+            "${plugin:dir}/.winc-bin/bin/winc-svn-ui" => env!("CARGO_BIN_EXE_winc-svn-ui"),
             program => panic!("unexpected program {program}"),
         });
         let param = |key, default| {

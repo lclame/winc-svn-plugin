@@ -343,6 +343,8 @@ fn packaged_entry_speaks_the_sidebar_protocol() {
     let relative = format!("bin/winc-svn-ui{}", std::env::consts::EXE_SUFFIX);
     let exe = format!("${{plugin:dir}}/{relative}");
     assert_eq!(m["main"]["command"], format!("{exe} svn sidebar"));
+    assert!(m["main"].get("binaries").is_none());
+    assert!(!m.to_string().contains(".winc-bin/"));
     let icon = m["contributes"]["pages"][0]["icon"].as_str().unwrap();
     assert_eq!(
         std::fs::read(dir.join(icon)).unwrap(),

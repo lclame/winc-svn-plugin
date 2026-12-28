@@ -25,14 +25,12 @@ fn run(cmd: &mut Command) -> Result<()> {
 fn manifest(mut plugin: Value, binary: &str) -> Value {
     assert_eq!(plugin["version"], VERSION);
     plugin["platforms"] = json!([SYSTEM]);
-    plugin["requires"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["program"] != PROGRAM);
+    // Manual ZIPs carry their own binary and must not trigger a registry download.
+    plugin["main"].as_object_mut().unwrap().remove("binaries");
     let pinned = format!("${{plugin:dir}}/bin/{binary}");
     plugin["main"]["command"] = json!(format!("{pinned} svn sidebar"));
     let pin = |item: &mut Value| {
-        if item["command"] == PROGRAM {
+        if item["command"] == format!("${{plugin:dir}}/.winc-bin/bin/{PROGRAM}") {
             item["command"] = json!(pinned);
         }
     };

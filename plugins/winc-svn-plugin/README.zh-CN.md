@@ -12,7 +12,7 @@
 
 在 Winc 终端检查 `svn --version --quiet` 和 `winc --version`。统一补丁、二进制比较和三栏合并需要 `winc` 命令。
 
-在「设置 → 模块」开启插件和终端。从[发布页](https://github.com/lizhian/winc-svn-plugin/releases)下载对应平台的 ZIP，在「设置 → 插件 → 添加插件」中安装并启用。升级前请先保存旧窗口中的草稿。ZIP 已包含原生程序。直接加载源码目录时，先安装同版本的 `winc-svn-ui`（1.4.0）并加入 PATH。
+在「设置 → 模块」开启插件和终端。从[发布页](https://github.com/lizhian/winc-svn-plugin/releases)下载对应平台的 ZIP，在「设置 → 插件 → 添加插件」中安装并启用。升级前请先保存旧窗口中的草稿。手动安装请选择 `winc-svn-plugin-*.zip`，包内已含原生程序。通过官方列表或 Git 安装时，Winc 自动下载并校验对应的 `winc-svn-ui-*.zip`。Winc 0.4.0 的插件市场不列出社区代码插件，请手动安装。
 
 插件申请执行 `svn`、`winc-svn-ui svn …` 和访问工作区文件的权限，用于读取当前文件、监听改动和打开差异。提交说明及筛选条件仅在进程内保存。插件通过 SVN 客户端与所选仓库通信，认证交给 SVN 管理，不另行上传工作区内容。可在「设置 → 插件 → SVN」调整提示语言、日志条数和快捷键。
 
