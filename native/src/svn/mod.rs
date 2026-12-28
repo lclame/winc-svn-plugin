@@ -1,4 +1,4 @@
-//! Operations shared by Winc commands and the CPUI worker.
+//! Operations shared by Winc commands and the sidebar.
 mod changes;
 mod commands;
 mod editor;
@@ -24,7 +24,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
-pub static STRINGS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+fn system_chinese() -> bool {
     let language = env::var("SVN_PLUGIN_LANGUAGE").unwrap_or_else(|_| "auto".into());
     let locale = if language == "auto" {
         ["LC_ALL", "LC_MESSAGES", "LANG"]
@@ -37,16 +37,41 @@ pub static STRINGS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
         language
     };
     let locale = locale.to_ascii_lowercase();
-    let data = if locale.starts_with("zh") || locale.starts_with("chinese") {
-        include_str!("../../../plugins/winc-svn-plugin/locales/zh-CN.json")
-    } else {
-        include_str!("../../../plugins/winc-svn-plugin/locales/en-US.json")
-    };
-    serde_json::from_str(data).expect("invalid bundled translations")
-});
+    locale.starts_with("zh") || locale.starts_with("chinese")
+}
 
-fn t(key: &'static str) -> &'static str {
-    &STRINGS[key]
+static CHINESE: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    LazyLock::new(|| std::sync::atomic::AtomicBool::new(system_chinese()));
+
+pub fn set_language(language: &str) {
+    CHINESE.store(
+        match language {
+            "zh-CN" => true,
+            "en-US" => false,
+            _ => system_chinese(),
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn t(key: &'static str) -> &'static str {
+    static EN: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!(
+            "../../../plugins/winc-svn-plugin/locales/en-US.json"
+        ))
+        .unwrap()
+    });
+    static ZH: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!(
+            "../../../plugins/winc-svn-plugin/locales/zh-CN.json"
+        ))
+        .unwrap()
+    });
+    if CHINESE.load(std::sync::atomic::Ordering::Relaxed) {
+        &ZH[key]
+    } else {
+        &EN[key]
+    }
 }
 
 // A desktop can pass a locale that isn't installed on a minimal Linux system.

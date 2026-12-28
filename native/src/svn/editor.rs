@@ -47,6 +47,24 @@ fn readonly(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 impl Svn {
+    /// Return the pristine content and whether the working side is absent.
+    pub fn compare_sides(
+        &self,
+        name: &str,
+        code: Option<&str>,
+        revision: &str,
+    ) -> Result<(Vec<u8>, bool)> {
+        let base = if revision == "BASE" && matches!(code, Some("A" | "?")) {
+            Vec::new()
+        } else {
+            self.run(&["cat", "-r", revision, "--", &peg(name)])?
+        };
+        Ok((
+            base,
+            code == Some("D") || !self.root.join(name).try_exists()?,
+        ))
+    }
+
     pub(super) fn editor(&self, action: &str, name: &str, revision: &str) -> Result<Editor> {
         let path = self.root.join(name);
         let mut editor = Editor::new();
@@ -74,14 +92,10 @@ impl Svn {
                     .context(t("script.diffFile"))?
                     .to_string_lossy();
                 let left = folder.path().join(format!("{revision}-{file}"));
-                let base = if revision == "BASE" && matches!(code, Some("A" | "?")) {
-                    Vec::new()
-                } else {
-                    self.run(&["cat", "-r", revision, "--", &peg(name)])?
-                };
+                let (base, absent) = self.compare_sides(name, code, revision)?;
                 readonly(&left, &base)?;
                 // A scheduled deletion is empty even when --keep-local left a file.
-                let right = if !path.try_exists()? || code == Some("D") {
+                let right = if absent {
                     let deleted = folder.path().join(format!("deleted-{file}"));
                     readonly(&deleted, &[])?;
                     deleted

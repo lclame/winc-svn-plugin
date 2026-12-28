@@ -1,0 +1,435 @@
+//! One Winc main process per editor window. Only this loop mutates the working copy.
+mod history;
+mod staging;
+use crate::svn::{self, Backend, Svn, t};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
+
+fn read(input: &mut impl BufRead) -> Result<Option<Value>> {
+    let mut size = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((key, n)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("Content-Length")
+        {
+            size = Some(n.trim().parse::<usize>()?);
+        }
+    }
+    let size = size.context("Missing Content-Length")?;
+    ensure!(size <= 16 * 1024 * 1024, "Oversized Winc message");
+    let mut body = vec![0; size];
+    input.read_exact(&mut body)?;
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
+fn send(method: &str, params: Value) -> Result<()> {
+    frame(json!({"jsonrpc":"2.0","method":method,"params":params}))
+}
+fn rpc(method: &str, params: Value) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    frame(
+        json!({"jsonrpc":"2.0","method":method,"params":params,"id":NEXT.fetch_add(1,Ordering::Relaxed)}),
+    )
+}
+fn frame(msg: Value) -> Result<()> {
+    let body = msg.to_string();
+    let mut out = io::stdout().lock();
+    write!(out, "Content-Length: {}\r\n\r\n{body}", body.len())?;
+    out.flush()?;
+    Ok(())
+}
+
+pub fn run() -> Result<()> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    let (tx, rx) = mpsc::sync_channel(64);
+    std::thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let msg = read(&mut input);
+            let done = !matches!(msg, Ok(Some(_)));
+            if tx.send(msg).is_err() || done {
+                break;
+            }
+        }
+    });
+    let mut page = Sidebar::default();
+    loop {
+        // A double click opens the file without leaving an unwanted diff behind.
+        let message = if let Some((deadline, _)) = &page.preview {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(msg) => msg?,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    let (_, row) = page.preview.take().unwrap();
+                    if let Err(e) = page.compare(row) {
+                        send(
+                            "winc/notify",
+                            json!({"message":e.to_string(),"level":"error"}),
+                        )?
+                    }
+                    continue;
+                }
+            }
+        } else {
+            rx.recv()??
+        };
+        let Some(msg) = message else { break };
+        if let Some(err) = msg["error"]["message"].as_str() {
+            send("winc/notify", json!({"message":err,"level":"error"}))?;
+            continue;
+        }
+        let method = msg["method"].as_str().unwrap_or_default();
+        if method == "winc/exit" {
+            break;
+        }
+        match page.event(method, &msg["params"]) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(e) => page.error = e.to_string(),
+        }
+        if page.open {
+            send("winc/render", json!({"page":"svn","nodes":page.nodes()}))?;
+            if let Some(id) = page.focus.take()
+                && page.backend.is_some()
+            {
+                rpc("winc/focus", json!({"page":"svn","id":id}))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Sidebar {
+    open: bool,
+    root: PathBuf,
+    limit: usize,
+    backend: Option<Backend>,
+    tab: usize,
+    error: String,
+    stage: staging::Stage,
+    logs: [history::History; 2],
+    active: Option<String>,
+    info: Value,
+    preview: Option<(Instant, svn::Row)>,
+    focus: Option<&'static str>,
+    pending_file: Option<String>,
+}
+
+impl Sidebar {
+    fn workspace(&mut self, place: &Value) {
+        let root = PathBuf::from(place["path"].as_str().unwrap_or_default());
+        *self = Self {
+            open: self.open,
+            limit: self.limit,
+            root,
+            ..Self::default()
+        };
+        if self.root.is_absolute() && place["remote"].is_null() && self.root.join(".svn").is_dir() {
+            self.backend = Some(Backend::new(
+                Svn::new(self.root.clone()),
+                ".".into(),
+                self.limit,
+            ));
+        }
+    }
+
+    fn request(&mut self, req: Value) -> Result<Value> {
+        self.backend
+            .as_mut()
+            .context(t("sidebar.noProject"))?
+            .handle(req, &AtomicBool::new(false))
+    }
+
+    fn show(&mut self, tab: usize, path: Option<String>) -> Result<()> {
+        self.error.clear();
+        self.preview = None;
+        self.tab = tab;
+        self.stage.cancel();
+        if self.backend.is_none() {
+            return Ok(());
+        }
+        match tab {
+            0 => self.refresh(false)?,
+            1 | 2 => {
+                let h = &mut self.logs[tab - 1];
+                let target = if tab == 1 {
+                    Some(".".to_owned())
+                } else {
+                    path.or_else(|| {
+                        if h.target.is_empty() {
+                            self.active.clone()
+                        } else {
+                            Some(h.target.clone())
+                        }
+                    })
+                };
+                let Some(target) = target else { return Ok(()) };
+                let target = Svn::new(self.root.clone())
+                    .local_path(&target)
+                    .inspect_err(|_| *h = history::History::default())?;
+                if tab == 2 && target == "." {
+                    *h = history::History::default();
+                    return Ok(());
+                }
+                if h.target != target {
+                    *h = history::History::new(target);
+                }
+                if h.unloaded() {
+                    h.load(&self.root, self.limit, false)?
+                }
+            }
+            3 => {
+                self.info = Value::Null;
+                self.info = self.request(json!({"op":"info"}))?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, method: &str, p: &Value) -> Result<bool> {
+        match method {
+            "winc/initialize" | "winc/settingsChanged" => {
+                let s = &p["settings"];
+                svn::set_language(s["messageLanguage"].as_str().unwrap_or("auto"));
+                self.limit = s["logLimit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
+                if method == "winc/initialize" {
+                    self.workspace(&p["workspace"])
+                }
+            }
+            "winc/workspaceChanged" => self.workspace(p),
+            "winc/activeEditorChanged" => {
+                self.active = p["path"].as_str().map(String::from);
+                return Ok(false);
+            }
+            "winc/pageOpened" if p["page"] == "svn" => {
+                self.open = true;
+            }
+            "winc/pageClosed" => self.open = false,
+            "winc/action" => {
+                let action = p["action"].as_str().unwrap_or_default();
+                let tab = match action {
+                    "commit" | "scope" | "changes" => 0,
+                    "log" | "search" => 1,
+                    "history" => 2,
+                    "info" => 3,
+                    _ => return Ok(false),
+                };
+                self.focus = match action {
+                    "commit" => Some("message"),
+                    "scope" => Some("scope"),
+                    "search" => Some("query"),
+                    _ => None,
+                };
+                if tab == 0 {
+                    self.stage.reset_scope(action == "scope");
+                }
+                let path = p["context"]["path"].as_str().map(String::from);
+                if !self.open {
+                    self.tab = tab;
+                    if tab == 2 {
+                        self.pending_file = path
+                    }
+                    send("winc/notify", json!({"message":t("sidebar.show")}))?;
+                    return Ok(false);
+                }
+                self.show(tab, path)?;
+            }
+            "winc/documentSaved" | "winc/filesChanged"
+                if self.open && self.tab == 0 && !self.stage.confirming() =>
+            {
+                self.refresh(false)?
+            }
+            "winc/click" | "winc/activate" | "winc/input" | "winc/submit" | "winc/change"
+                if self.open && p["page"] == "svn" && self.backend.is_some() =>
+            {
+                if method == "winc/change" && p["id"] == "tabs" {
+                    let tab = p["value"]
+                        .as_u64()
+                        .filter(|n| *n < 4)
+                        .context("Invalid tab")?;
+                    self.show(tab as usize, None)?;
+                } else {
+                    self.error.clear();
+                    return match self.tab {
+                        0 => self.stage_event(method, p),
+                        1 | 2 => self.history_event(method, p),
+                        3 if method == "winc/click" => {
+                            match p["id"].as_str() {
+                                Some("refresh") => self.show(3, None)?,
+                                Some("copy-url") => copy_text(
+                                    self.info["url"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .context(t("panel.stale"))?,
+                                )?,
+                                Some("copy-all") => copy_text(
+                                    self.info["text"].as_str().context(t("panel.stale"))?,
+                                )?,
+                                _ => return Ok(false),
+                            }
+                            Ok(true)
+                        }
+                        _ => Ok(false),
+                    };
+                }
+            }
+            _ => return Ok(false),
+        }
+        if self.open
+            && matches!(
+                method,
+                "winc/pageOpened" | "winc/workspaceChanged" | "winc/settingsChanged"
+            )
+        {
+            if method != "winc/settingsChanged" {
+                let patterns = if self.backend.is_some() {
+                    json!(["**/*"])
+                } else {
+                    Value::Null
+                };
+                rpc("winc/watchFiles", json!({"patterns":patterns}))?;
+            }
+            let path = self.pending_file.take();
+            self.show(self.tab, path)?;
+        }
+        Ok(true)
+    }
+    fn nodes(&self) -> Vec<Value> {
+        let titles = [
+            "panel.changes",
+            "sidebar.log",
+            "sidebar.history",
+            "sidebar.info",
+        ]
+        .map(t);
+        let mut nodes = vec![
+            json!({"type":"tabs","id":"tabs","titles":titles,"selected":self.tab,
+            "children":titles.map(|_|json!({"type":"box","children":[]}))}),
+        ];
+        if self.backend.is_none() {
+            nodes.push(text(t("sidebar.noProject")));
+            return nodes;
+        }
+        if !self.error.is_empty() {
+            nodes.push(json!({"type":"text","tone":"error","text":self.error}));
+        }
+        match self.tab {
+            1 | 2 => self.logs[self.tab - 1].nodes(&mut nodes, self.tab == 2),
+            3 => {
+                nodes.push(line(vec![
+                    text(t("info.title")),
+                    icon("refresh", "panel.refresh", "refresh"),
+                ]));
+                if let Some(body) = self.info["text"].as_str() {
+                    nodes.push(
+                        json!({"type":"box","id":"report","grow":true,"children":[text(body)]}),
+                    );
+                    let mut actions = vec![button("copy-all", "info.copyAll")];
+                    if self.info["url"].as_str().is_some_and(|s| !s.is_empty()) {
+                        actions.push(button("copy-url", "info.copyUrl"))
+                    }
+                    nodes.push(line(actions));
+                }
+            }
+            _ => self.stage.nodes(&mut nodes),
+        }
+        nodes
+    }
+}
+
+fn text(value: &str) -> Value {
+    json!({"type":"text","text":value})
+}
+fn line(children: Vec<Value>) -> Value {
+    json!({"type":"box","direction":"row","gap":4,"align":"center","children":children})
+}
+fn button(id: &str, key: &'static str) -> Value {
+    json!({"type":"button","id":id,"text":t(key)})
+}
+fn primary(id: &str, key: &'static str, disabled: bool) -> Value {
+    json!({"type":"button","id":id,"text":t(key),"primary":true,"disabled":disabled})
+}
+fn icon(id: &str, key: &'static str, name: &str) -> Value {
+    json!({"type":"button","id":id,"text":t(key),"tooltip":t(key),"subtle":true,"compact":true,"icon":format!("winc:{name}")})
+}
+fn menu(id: &str, options: Vec<&str>) -> Value {
+    json!({"type":"select","id":id,"kind":"menu","icon":"winc:list","compact":true,"tooltip":t("ui.more"),"options":options})
+}
+fn pager(prev: bool, next: bool) -> Value {
+    line(vec![
+        json!({"type":"button","id":"prev","text":"‹","disabled":!prev}),
+        json!({"type":"button","id":"next","text":"›","disabled":!next}),
+    ])
+}
+
+// The CLI reads stdin into a new editor document in the running instance.
+fn show_patch(patch: Value) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(crate::tools::executable("winc").context(t("requires.winc"))?);
+    cmd.arg("-").stdin(Stdio::piped()).stdout(Stdio::null());
+    let mut child = cmd.spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(patch.as_str().unwrap().as_bytes());
+    ensure!(child.wait()?.success(), "Winc");
+    written?;
+    Ok(())
+}
+
+// Winc exposes text selection, but no clipboard message in 0.4.0.
+fn copy_text(text: &str) -> Result<()> {
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "macos")]
+    let tools = ["pbcopy"];
+    #[cfg(target_os = "windows")]
+    let tools = ["clip"];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let tools = ["wl-copy", "xclip", "xsel"];
+    let (name, exe) = tools
+        .iter()
+        .find_map(|name| crate::tools::executable(name).map(|exe| (*name, exe)))
+        .context(t("sidebar.clipboard"))?;
+    let mut cmd = Command::new(exe);
+    match name {
+        "xclip" => {
+            cmd.args(["-selection", "clipboard"]);
+        }
+        "xsel" => {
+            cmd.args(["--clipboard", "--input"]);
+        }
+        _ => {}
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    #[cfg(windows)]
+    let data: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    #[cfg(not(windows))]
+    let data = text.as_bytes();
+    let written = child.stdin.take().unwrap().write_all(data.as_ref());
+    ensure!(child.wait()?.success(), t("sidebar.clipboard"));
+    written?;
+    send("winc/notify", json!({"message":t("info.copied")}))
+}

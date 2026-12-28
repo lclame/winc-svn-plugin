@@ -1,4 +1,4 @@
-//! The CPUI worker owns the last displayed snapshot and the pending approval.
+//! The sidebar owns the last displayed snapshot and the pending approval.
 //! SVN writes are serialized here, independently of window drawing.
 use super::changes::{Scope, batches, tracked};
 use super::log::Log;
@@ -47,7 +47,7 @@ pub struct Backend {
     log: Log,
     rows: Vec<Row>,
     cache: HashMap<String, (Stamp, Option<Counts>)>,
-    approval: Option<(Scope, String)>,
+    approval: Option<(Scope, String, String)>,
 }
 
 impl Backend {
@@ -92,9 +92,10 @@ impl Backend {
             }
             "prepare" | "preview" => {
                 self.approval = None;
-                let scope = svn.scope("staged", &self.rows)?;
+                let selection = request["scope"].as_str().unwrap_or("staged");
+                let scope = svn.scope(selection, &self.rows)?;
                 ensure!(
-                    scope == svn.scope("staged", &svn.changes(".")?)?,
+                    scope == svn.scope(selection, &svn.changes(".")?)?,
                     t("panel.stale")
                 );
                 if op == "preview" {
@@ -104,15 +105,16 @@ impl Backend {
                 let message = request["message"].as_str().unwrap();
                 ensure!(!message.trim().is_empty(), t("message.empty"));
                 let reply = json!(scope);
-                self.approval = Some((scope, message.into()));
+                self.approval = Some((scope, message.into(), selection.into()));
                 return Ok(reply);
             }
             "commit" => {
                 // Consume the confirmation once, even if another client changed
                 // the WC while the user was reading the list of paths.
-                let (approved, message) = self.approval.take().context(t("panel.stale"))?;
+                let (approved, message, selection) =
+                    self.approval.take().context(t("panel.stale"))?;
                 ensure!(
-                    approved == svn.scope("staged", &svn.changes(".")?)?,
+                    approved == svn.scope(&selection, &svn.changes(".")?)?,
                     t("panel.stale")
                 );
                 return Ok(decode(&svn.commit(approved, &message)?).trim().into());

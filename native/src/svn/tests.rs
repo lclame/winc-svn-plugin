@@ -1,9 +1,7 @@
 use super::*;
-use crate::bridge::{Bridge, Session};
 use serde_json::{Value, json};
 use std::fs;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 #[path = "../../tests/support/mod.rs"]
 mod support;
@@ -101,55 +99,6 @@ fn info_keeps_all_fields_and_original_url_after_switch() {
     assert!(text.contains(&url.trim().replace(&encoded, branch)));
     assert!(text.contains(&format!("^/branches/{branch}")));
     assert!(!text.contains(&encoded));
-}
-
-#[test]
-fn focus_is_scoped_by_root_screen_and_target() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path();
-    let mut stage = Session::open(path, "files", ".").unwrap().unwrap();
-    let mut log = Session::open(path, "log", ".").unwrap().unwrap();
-    let mut info = Session::open(path, "info", ".").unwrap().unwrap();
-    let _file = Session::open(path, "history", "a").unwrap().unwrap();
-    let _other = Session::open(&path.join("other"), "files", ".")
-        .unwrap()
-        .unwrap();
-    for focus in ["commit", "search", "info"] {
-        assert!(Session::open(path, focus, ".").unwrap().is_none());
-    }
-    assert_eq!(stage.focus().unwrap(), Some(true));
-    assert_eq!(log.focus().unwrap(), Some(true));
-    assert_eq!(info.focus().unwrap(), Some(false));
-    assert_eq!(stage.focus().unwrap(), None);
-    drop(stage);
-    assert!(Session::open(path, "commit", ".").unwrap().is_some());
-}
-
-#[test]
-fn worker_refreshes_reuses_and_handles_errors_without_a_subprocess() {
-    let repo = Repo::new();
-    let (cfg, mut b) = Bridge::start(repo.client(), &repo.wc, &["files"], true)
-        .unwrap()
-        .unwrap();
-    assert_eq!(cfg.project, repo.wc.file_name().unwrap().to_str().unwrap());
-    assert_eq!(cfg.focus, "files");
-    b.listen(cpui::Waker::new(|| {}));
-    let receive = || b.events.recv_timeout(Duration::from_secs(10)).unwrap();
-    b.send.send(json!({"op":"refresh"})).unwrap();
-    let reply = receive();
-    assert_eq!(reply.data["groups"], json!([]), "{:?}", reply.error);
-    assert!(
-        Bridge::start(repo.client(), &repo.wc, &["commit"], true)
-            .unwrap()
-            .is_none()
-    );
-    let focus = receive();
-    assert_eq!(focus.op, "focus");
-    assert_eq!(focus.data, true);
-    b.send.send(json!({"op":"commit"})).unwrap();
-    assert!(receive().error.is_some());
-    b.send.send(json!({"op":"info"})).unwrap();
-    assert!(receive().data["url"].as_str().unwrap().ends_with("/trunk"));
 }
 
 #[test]

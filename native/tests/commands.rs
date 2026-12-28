@@ -53,7 +53,6 @@ impl Repo {
                 .replace("${file:path}", path.to_str().unwrap())
                 .replace("${file:line}", param("line", "1"))
                 .replace("${setting:messageLanguage}", param("lang", "en-US"))
-                .replace("${setting:panelTheme}", "dark")
                 .replace("${setting:logLimit}", "50");
             for (key, val) in params {
                 s = s.replace(&format!("${{input:{key}}}"), val);
@@ -94,36 +93,6 @@ impl Repo {
     #[track_caller]
     fn reject(&self, id: &str, params: &[(&str, &str)]) -> String {
         self.call(id, params, false)
-    }
-}
-
-#[test]
-fn every_window_launcher_reports_failure_before_ready() {
-    let repo = Repo::new();
-    // Make session creation fail before the child can open a display. The
-    // launcher must return a localized error, not report a successful reuse.
-    let unavailable = repo.wc.join("other.txt");
-    for id in [
-        "open-panel",
-        "focus-commit",
-        "log",
-        "log-search",
-        "history",
-        "info",
-    ] {
-        let output = repo
-            .command(id, &[("lang", "zh-CN")])
-            .env("TMPDIR", &unavailable)
-            .env("TEMP", &unavailable)
-            .env("TMP", &unavailable)
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "{id}");
-        assert!(output.stdout.is_empty(), "{id}");
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("无法打开 SVN 窗口"), "{id}: {error}");
-        assert!(error.contains("os error"), "{id}: {error}");
-        assert!(!error.contains("图形桌面"), "{id}: {error}");
     }
 }
 
@@ -288,14 +257,6 @@ fn single_selection_paths_are_escaped_and_validated() {
         repo.reject("stage-selected", &[("changed", value)]);
     }
     assert!(!repo.invoke("status", &[]).contains("winc-staged"));
-    assert!(
-        repo.reject("history", &[("file", "../elsewhere")])
-            .contains("outside")
-    );
-    assert!(
-        repo.reject("history", &[("file", ".svn/wc.db")])
-            .contains("regular file")
-    );
 }
 
 #[test]

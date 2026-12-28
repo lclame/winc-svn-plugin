@@ -49,32 +49,11 @@ fn translations_and_ui_references() {
         .collect();
     assert_eq!(commands.len(), items(ui, "commands").len());
     let mut targets: BTreeSet<String> = commands.keys().map(|s| s.to_string()).collect();
-    let inputs: BTreeSet<_> = items(ui, "inputs")
-        .iter()
-        .map(|i| field(i, "key"))
-        .collect();
-    for d in items(ui, "dialogs") {
-        targets.insert(format!("dialog:lizhian.svn.{}", field(d, "id")));
-        let values: BTreeSet<_> = items(d, "fields")
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(values.is_subset(&inputs));
-        let buttons = items(d, "fields")
-            .iter()
-            .filter(|f| f.is_object())
-            .chain(d["footer"].get("left"))
-            .chain(items(&d["footer"], "right"));
-        for button in buttons {
-            let c = commands[field(button, "command")];
-            for input in fields(&c.to_string())
-                .iter()
-                .filter_map(|s| s.strip_prefix("input:"))
-            {
-                assert!(values.contains(input), "{input}");
-            }
-        }
+    targets.insert("page:lizhian.svn.svn".into());
+    for name in ["commit", "scope", "log", "history", "info", "search"] {
+        targets.insert(format!("main:lizhian.svn.{name}"));
     }
+    assert!(ui.get("dialogs").is_none());
     for section in ["buttons", "menus", "keybindings"] {
         for item in items(ui, section) {
             assert!(targets.contains(field(item, "command")));
@@ -89,7 +68,8 @@ fn scoped_process_permissions_and_command_safety() {
         MANIFEST["permissions"],
         json!([
             {"kind":"process","command":"winc-svn-ui","args":["svn"]},
-            {"kind":"process","command":"svn"}
+            {"kind":"process","command":"svn"},
+            "file"
         ])
     );
     assert_eq!(MANIFEST["requires"][1]["program"], "winc-svn-ui");
@@ -142,30 +122,23 @@ fn scoped_process_permissions_and_command_safety() {
         inputs.iter().find(|i| i["key"] == "message").unwrap()["remember"],
         false
     );
-    for id in [
-        "open-panel",
-        "focus-commit",
-        "log",
-        "log-search",
-        "history",
-        "info",
-    ] {
-        let cmd = find(id);
-        assert_eq!(cmd["command"], "winc-svn-ui");
-        assert_eq!(cmd["args"][1], "panel");
-        assert_eq!(cmd["when"]["remote"], false);
-        assert_eq!(cmd["in"], "background");
-        assert_eq!(cmd["output"], json!({"to":"notify","title":false}));
-    }
+    assert_eq!(MANIFEST["winc"], ">=0.4.0");
+    assert_eq!(MANIFEST["type"], "code");
+    assert_eq!(MANIFEST["main"]["command"], "winc-svn-ui svn sidebar");
+    assert_eq!(items(ui, "pages").len(), 1);
+    assert_eq!(ui["pages"][0]["where"], "sidebar");
+    assert_eq!(ui["pages"][0]["id"], "svn");
+    assert!(commands.iter().all(|c| c["args"][1] != "panel"));
     let buttons = items(ui, "buttons");
     let status: Vec<_> = buttons
         .iter()
         .filter(|b| b["where"] == "statusBar")
         .map(|b| (b["when"]["remote"].as_bool().unwrap(), field(b, "command")))
         .collect();
-    assert_eq!(status, [(false, "info"), (true, "info-remote")]);
-    assert_eq!(find("info")["args"][2], "info");
-    assert_eq!(find("info")["save"], "none");
+    assert_eq!(
+        status,
+        [(false, "main:lizhian.svn.info"), (true, "info-remote")]
+    );
     assert_eq!(find("info-remote")["output"], "newDocument");
     assert_eq!(find("info-remote")["when"]["remote"], true);
     for bar in ["toolbar", "tabBar", "statusBar"] {
@@ -174,7 +147,7 @@ fn scoped_process_permissions_and_command_safety() {
 }
 
 #[test]
-fn keys_follow_git_on_each_platform_and_fall_back_to_dialogs() {
+fn keys_follow_git_on_each_platform_and_target_the_sidebar() {
     let ui = &MANIFEST["contributes"];
     let bindings = items(ui, "keybindings");
     for item in bindings.iter().chain(items(ui, "buttons")) {
@@ -185,48 +158,20 @@ fn keys_follow_git_on_each_platform_and_fall_back_to_dialogs() {
         ("linux", "ctrl", "alt"),
         ("windows", "ctrl", "alt"),
     ] {
-        for panels in [true, false] {
-            let mut keys = BTreeMap::new();
-            for b in bindings {
-                let settings = &b["when"]["settings"];
-                if items(b, "platforms").contains(&json!(system))
-                    && settings["panelShortcuts"].as_bool().unwrap_or(panels) == panels
-                {
-                    assert_eq!(settings["gitKeys"], true);
-                    assert!(keys.insert(field(b, "key"), field(b, "command")).is_none());
-                }
-            }
-            let key = |k: String| keys.get(k.as_str()).copied().unwrap_or("");
-            assert_eq!(
-                key(format!("{alt}+0")),
-                if panels {
-                    "open-panel"
-                } else {
-                    "dialog:lizhian.svn.changes"
-                }
-            );
-            assert_eq!(
-                key(format!("{alt}+9")),
-                if panels {
-                    "log"
-                } else {
-                    "dialog:lizhian.svn.log"
-                }
-            );
-            assert_eq!(
-                key(format!("{cmd}+k")),
-                if panels {
-                    "focus-commit"
-                } else {
-                    "dialog:lizhian.svn.commit"
-                }
-            );
-            assert_eq!(key(format!("{cmd}+shift+k")), "dialog:lizhian.svn.commit");
-            assert_eq!(key(format!("{cmd}+t")), "update");
-            assert_eq!(key(format!("{cmd}+alt+z")), "rollback");
-            for k in ["d", "r"] {
-                assert_eq!(key(format!("{cmd}+{k}")), "");
+        let mut keys = BTreeMap::new();
+        for b in bindings {
+            if items(b, "platforms").contains(&json!(system)) {
+                assert_eq!(b["when"]["settings"], json!({"gitKeys":true}));
+                assert!(keys.insert(field(b, "key"), field(b, "command")).is_none());
             }
         }
+        let key = |k: String| keys.get(k.as_str()).copied().unwrap_or("");
+        assert_eq!(key(format!("{alt}+0")), "page:lizhian.svn.svn");
+        assert_eq!(key(format!("{alt}+9")), "main:lizhian.svn.log");
+        assert_eq!(key(format!("{cmd}+k")), "main:lizhian.svn.commit");
+        assert_eq!(key(format!("{cmd}+shift+k")), "main:lizhian.svn.scope");
+        assert_eq!(key(format!("{cmd}+t")), "update");
+        assert_eq!(key(format!("{cmd}+alt+z")), "rollback");
+        assert_eq!(keys.len(), 6);
     }
 }

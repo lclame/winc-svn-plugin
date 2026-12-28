@@ -30,6 +30,7 @@ fn manifest(mut plugin: Value, binary: &str) -> Value {
         .unwrap()
         .retain(|r| r["program"] != PROGRAM);
     let pinned = format!("${{plugin:dir}}/bin/{binary}");
+    plugin["main"]["command"] = json!(format!("{pinned} svn sidebar"));
     let pin = |item: &mut Value| {
         if item["command"] == PROGRAM {
             item["command"] = json!(pinned);
