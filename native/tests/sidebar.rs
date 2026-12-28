@@ -86,6 +86,16 @@ impl Host {
     }
 
     fn render(&mut self) -> Value {
+        let nodes = self.next_render();
+        if nodes[0]["loading"] == true {
+            let ready = self.next_render();
+            assert_ne!(ready[0]["loading"], true);
+            return ready;
+        }
+        nodes
+    }
+
+    fn next_render(&mut self) -> Value {
         loop {
             let v = self
                 .out
@@ -333,6 +343,11 @@ fn packaged_entry_speaks_the_sidebar_protocol() {
     let relative = format!("bin/winc-svn-ui{}", std::env::consts::EXE_SUFFIX);
     let exe = format!("${{plugin:dir}}/{relative}");
     assert_eq!(m["main"]["command"], format!("{exe} svn sidebar"));
+    let icon = m["contributes"]["pages"][0]["icon"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read(dir.join(icon)).unwrap(),
+        include_bytes!("../../plugins/winc-svn-plugin/svn.svg")
+    );
     assert_eq!(m["permissions"][0]["command"], exe);
     let mut host = Host::launch(&repo, &dir.join(relative));
     assert!(host.render().to_string().contains("^/trunk"));
@@ -498,4 +513,138 @@ fn long_revision_lists_paths_in_reachable_batches() {
             .contains("item259.txt")
     );
     assert!(node(&last, "prev-paths").is_some());
+}
+
+#[test]
+fn tab_switch_and_refresh_show_progress_until_success_or_error() {
+    let repo = Repo::new();
+    let mut host = Host::start(&repo);
+    let check = |host: &mut Host, tab: usize, label: &str, method: &str, params: Value| {
+        host.send(method, params);
+        let loading = host.next_render();
+        assert_eq!(loading[0]["selected"], tab);
+        assert_eq!(loading[0]["loading"], true);
+        assert_eq!(node(&loading, "loading").unwrap()["kind"], "spinner");
+        assert!(loading.to_string().contains(label));
+        let done = host.next_render();
+        assert_eq!(done[0]["selected"], tab);
+        assert_ne!(done[0]["loading"], true);
+        assert!(node(&done, "loading").is_none());
+        done
+    };
+    // Consume the initial Changes render before exercising the switcher.
+    host.render();
+    for (tab, label) in [
+        (1, "Loading log"),
+        (2, "Loading file history"),
+        (3, "Loading repository information"),
+        (0, "Loading changes"),
+    ] {
+        if tab == 2 {
+            host.send("activeEditorChanged", json!({"path":repo.wc.join(FILE)}));
+        }
+        check(
+            &mut host,
+            tab,
+            label,
+            "change",
+            json!({"page":"svn","id":"tabs","property":"selected","value":tab}),
+        );
+        check(
+            &mut host,
+            tab,
+            label,
+            "click",
+            json!({"page":"svn","id":"refresh"}),
+        );
+    }
+    std::fs::rename(repo.wc.join(".svn"), repo.wc.join(".backup")).unwrap();
+    let error = check(
+        &mut host,
+        0,
+        "Loading changes",
+        "click",
+        json!({"page":"svn","id":"refresh"}),
+    );
+    assert!(error.to_string().contains("\"tone\":\"error\""));
+}
+
+#[test]
+fn sidebar_scopes_changes_to_the_opened_versioned_subdirectory() {
+    let repo = Repo::new();
+    let folder = repo.wc.join("src");
+    std::fs::create_dir(&folder).unwrap();
+    repo.write("src/inside.txt", "inside");
+    repo.svn(&["add", "src"]);
+    repo.write("other.txt", "outside");
+    let mut host = Host::start(&repo);
+    host.render();
+    host.send("workspaceChanged", json!({"path":folder}));
+    let view = host.render().to_string();
+    assert!(
+        view.contains("inside.txt") && !view.contains("other.txt"),
+        "{view}"
+    );
+}
+
+#[test]
+fn nested_working_copies_are_selectable_and_plain_folders_have_no_svn_controls() {
+    let repo = Repo::new();
+    let project = repo.base.join("workspace");
+    std::fs::create_dir_all(project.join("nested")).unwrap();
+    let mut host = Host::start(&repo);
+    host.render();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&repo.wc, project.join("linked")).unwrap();
+    host.send("workspaceChanged", json!({"path":project}));
+    let empty = host.render();
+    assert!(node(&empty, "tabs").is_none() && node(&empty, "message").is_none());
+    repo.svn_at(
+        &project,
+        &["checkout", &format!("{}/trunk", repo.url), "nested/alpha"],
+    );
+    std::fs::write(project.join("nested/alpha/in-alpha.txt"), "alpha").unwrap();
+    host.send("workspaceChanged", json!({"path":project}));
+    let one = host.render();
+    assert!(one.to_string().contains("in-alpha.txt"));
+    repo.svn_at(
+        &project,
+        &["checkout", &format!("{}/trunk", repo.url), "beta"],
+    );
+    std::fs::write(project.join("beta/in-beta.txt"), "beta").unwrap();
+    host.send("workspaceChanged", json!({"path":project}));
+    let many = host.render();
+    let select = node(&many, "working-copy").unwrap();
+    assert_eq!(select["options"].as_array().unwrap().len(), 2);
+    assert!(node(&many, "message").is_none());
+    let beta = host.change("working-copy", json!(0));
+    assert!(beta.to_string().contains("in-beta.txt") && !beta.to_string().contains("in-alpha.txt"));
+    host.send(
+        "input",
+        json!({"page":"svn","id":"message","value":"draft in beta"}),
+    );
+    host.render();
+    let alpha = host.change("working-copy", json!(1));
+    assert!(
+        alpha.to_string().contains("in-alpha.txt") && !alpha.to_string().contains("in-beta.txt")
+    );
+    assert_eq!(node(&alpha, "message").unwrap()["value"], "");
+    let beta = host.change("working-copy", json!(0));
+    assert_eq!(node(&beta, "message").unwrap()["value"], "draft in beta");
+}
+
+#[test]
+fn local_metadata_changes_recheck_sidebar_availability() {
+    let repo = Repo::new();
+    let mut host = Host::start(&repo);
+    host.render();
+    let admin = repo.wc.join(".svn");
+    let backup = repo.wc.join(".backup");
+    let changed = json!({"files":[{"path":admin}],"rescan":false});
+    std::fs::rename(&admin, &backup).unwrap();
+    host.send("filesChanged", changed.clone());
+    assert!(node(&host.render(), "tabs").is_none());
+    std::fs::rename(&backup, &admin).unwrap();
+    host.send("filesChanged", changed);
+    assert!(node(&host.render(), "tabs").is_some());
 }

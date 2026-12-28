@@ -113,6 +113,10 @@ impl Svn {
         Self { root }
     }
 
+    pub fn is_versioned_dir(&self) -> bool {
+        self.item("wc-root", ".").is_ok()
+    }
+
     fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
         self.run_in(&self.root, args, None)
     }

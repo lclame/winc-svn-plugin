@@ -128,6 +128,16 @@ fn scoped_process_permissions_and_command_safety() {
     assert_eq!(items(ui, "pages").len(), 1);
     assert_eq!(ui["pages"][0]["where"], "sidebar");
     assert_eq!(ui["pages"][0]["id"], "svn");
+    assert_eq!(ui["pages"][0]["icon"], "svn.svg");
+    let svg = include_str!("../../plugins/winc-svn-plugin/svn.svg");
+    assert_eq!(
+        roxmltree::Document::parse(svg)
+            .unwrap()
+            .root_element()
+            .tag_name()
+            .name(),
+        "svg"
+    );
     assert!(commands.iter().all(|c| c["args"][1] != "panel"));
     let buttons = items(ui, "buttons");
     let status: Vec<_> = buttons
@@ -150,8 +160,21 @@ fn scoped_process_permissions_and_command_safety() {
 fn keys_follow_git_on_each_platform_and_target_the_sidebar() {
     let ui = &MANIFEST["contributes"];
     let bindings = items(ui, "keybindings");
-    for item in bindings.iter().chain(items(ui, "buttons")) {
-        assert_eq!(item["when"]["projectFiles"], json!([".svn"]));
+    for item in bindings
+        .iter()
+        .chain(items(ui, "buttons"))
+        .chain(items(ui, "menus"))
+    {
+        let command = field(item, "command");
+        let paths = &item["when"]["projectFiles"];
+        if command.starts_with("page:") || command.starts_with("main:") {
+            assert_eq!(paths[0], ".svn/wc.db");
+            assert_eq!(paths[1], "*/.svn/wc.db");
+            assert_eq!(item["when"]["remote"], false);
+        } else {
+            // Standalone CLI commands run in the project root, never a guessed child.
+            assert_eq!(paths, &json!([".svn"]));
+        }
     }
     for (system, cmd, alt) in [
         ("macos", "cmd", "cmd"),

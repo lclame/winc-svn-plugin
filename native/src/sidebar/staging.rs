@@ -88,7 +88,7 @@ pub(super) struct Stage {
     data: Changes,
     collapsed: HashSet<String>,
     selected: String,
-    message: String,
+    pub(super) message: String,
     pending: Option<(String, Value)>,
     offset: usize,
     advanced: bool,
@@ -298,7 +298,10 @@ impl Sidebar {
                 let patch = self.request(json!({"op":"preview","scope":self.stage.scope()}))?;
                 show_patch(patch)?;
             }
-            ("winc/click", "refresh") => self.refresh(true)?,
+            ("winc/click", "refresh") => {
+                self.loading()?;
+                self.refresh(true)?;
+            }
             ("winc/click", "prev-files") => {
                 self.stage.offset = self.stage.offset.saturating_sub(BATCH)
             }

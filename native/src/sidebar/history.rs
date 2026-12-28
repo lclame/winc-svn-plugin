@@ -32,7 +32,7 @@ impl History {
             ..Default::default()
         }
     }
-    pub fn load(
+    fn load(
         &mut self,
         root: &std::path::Path,
         limit: usize,
@@ -86,7 +86,7 @@ impl History {
         self.path_start = self.path.unwrap_or_default() / BATCH * BATCH;
     }
 
-    pub fn nodes(&self, nodes: &mut Vec<Value>, file: bool) {
+    pub fn toolbar(&self, nodes: &mut Vec<Value>, file: bool, loading: bool) {
         if file {
             nodes.push(line(vec![
                 icon("current", "sidebar.current", "file"),
@@ -101,12 +101,20 @@ impl History {
             }
         }
         let input = if file { "file-query" } else { "query" };
-        nodes.push(line(vec![
-            json!({"type":"input","id":input,"value":self.query,
-                   "placeholder":t("log.hint"),"tooltip":t("log.enter")}),
-            icon("search", "log.search", "search"),
-            icon("refresh", "panel.refresh", "refresh"),
-        ]));
+        let mut controls = vec![json!({"type":"input","id":input,"value":self.query,
+                   "placeholder":t("log.hint"),"tooltip":t("log.enter")})];
+        if !loading {
+            controls.push(icon("search", "log.search", "search"));
+            controls.push(icon("refresh", "panel.refresh", "refresh"));
+        }
+        nodes.push(line(controls));
+    }
+
+    pub fn nodes(&self, nodes: &mut Vec<Value>, file: bool) {
+        self.toolbar(nodes, file, false);
+        if file && self.target.is_empty() {
+            return;
+        }
         let total = self.visible().count();
         let items: Vec<_> = self
             .visible()
@@ -180,6 +188,11 @@ impl History {
 }
 
 impl Sidebar {
+    pub(super) fn load_history(&mut self, more: bool) -> Result<()> {
+        self.loading()?;
+        self.logs[self.tab - 1].load(&self.root, self.limit, more, &self.cancel)
+    }
+
     pub(super) fn history_event(&mut self, method: &str, p: &Value) -> Result<bool> {
         let h = &mut self.logs[self.tab - 1];
         let id = p["id"].as_str().unwrap_or_default();
@@ -191,14 +204,14 @@ impl Sidebar {
                     h.select(h.revision)
                 } else {
                     h.search = h.query.clone();
-                    h.load(&self.root, self.limit, false, &self.cancel)?;
+                    self.load_history(false)?;
                 }
             }
             ("winc/click", "search" | "older" | "refresh") => {
                 if id != "older" {
                     h.search = h.query.clone()
                 }
-                h.load(&self.root, self.limit, id == "older", &self.cancel)?;
+                self.load_history(id == "older")?;
             }
             ("winc/click", "prev-revisions" | "next-revisions") => {
                 let start = if id == "prev-revisions" {

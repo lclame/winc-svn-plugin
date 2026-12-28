@@ -223,6 +223,7 @@ fn main() -> Result<()> {
         "README.zh-CN.md",
         "LICENSE",
         "CHANGELOG.md",
+        "svn.svg",
         "locales/en-US.json",
         "locales/zh-CN.json",
     ];

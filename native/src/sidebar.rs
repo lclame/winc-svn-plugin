@@ -1,6 +1,7 @@
 //! One Winc main process per editor window. Only this loop mutates the working copy.
 mod history;
 mod staging;
+mod workspace;
 use crate::svn::{self, Backend, Svn, t};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -130,6 +131,7 @@ pub fn run() -> Result<()> {
 struct Sidebar {
     open: bool,
     cancel: Arc<AtomicBool>,
+    workspace: workspace::Workspace,
     root: PathBuf,
     limit: usize,
     backend: Option<Backend>,
@@ -146,20 +148,16 @@ struct Sidebar {
 
 impl Sidebar {
     fn workspace(&mut self, place: &Value) {
-        let root = PathBuf::from(place["path"].as_str().unwrap_or_default());
         *self = Self {
             open: self.open,
             cancel: self.cancel.clone(),
             limit: self.limit,
-            root,
             ..Self::default()
         };
-        if self.root.is_absolute() && place["remote"].is_null() && self.root.join(".svn").is_dir() {
-            self.backend = Some(Backend::new(
-                Svn::new(self.root.clone()),
-                ".".into(),
-                self.limit,
-            ));
+        if place["remote"].is_null()
+            && let Some(path) = place["path"].as_str()
+        {
+            self.workspace.folder = PathBuf::from(path);
         }
     }
 
@@ -179,7 +177,10 @@ impl Sidebar {
             return Ok(());
         }
         match tab {
-            0 => self.refresh(false)?,
+            0 => {
+                self.loading()?;
+                self.refresh(false)?;
+            }
             1 | 2 => {
                 let h = &mut self.logs[tab - 1];
                 let target = if tab == 1 {
@@ -205,10 +206,11 @@ impl Sidebar {
                     *h = history::History::new(target);
                 }
                 if h.unloaded() {
-                    h.load(&self.root, self.limit, false, &self.cancel)?
+                    self.load_history(false)?
                 }
             }
             3 => {
+                self.loading()?;
                 self.info = Value::Null;
                 self.info = self.request(json!({"op":"info"}))?;
             }
@@ -265,8 +267,17 @@ impl Sidebar {
                 }
                 self.show(tab, path)?;
             }
+            "winc/change" if self.open && p["page"] == "svn" && p["id"] == "working-copy" => {
+                self.choose_root(&p["value"])?;
+            }
+            "winc/filesChanged" if self.open && self.workspace.needs_scan(p) && self.discover() => {
+                self.show(self.tab, None)?;
+            }
             "winc/documentSaved" | "winc/filesChanged"
-                if self.open && self.tab == 0 && !self.stage.confirming() =>
+                if self.open
+                    && self.backend.is_some()
+                    && self.tab == 0
+                    && !self.stage.confirming() =>
             {
                 self.refresh(false)?
             }
@@ -313,7 +324,8 @@ impl Sidebar {
             )
         {
             if method != "winc/settingsChanged" {
-                let patterns = if self.backend.is_some() {
+                self.discover();
+                let patterns = if self.workspace.folder.is_absolute() {
                     json!(["**/*"])
                 } else {
                     Value::Null
@@ -325,7 +337,7 @@ impl Sidebar {
         }
         Ok(true)
     }
-    fn nodes(&self) -> Vec<Value> {
+    fn tabs(&self, loading: bool) -> Value {
         let titles = [
             "panel.changes",
             "sidebar.log",
@@ -334,12 +346,37 @@ impl Sidebar {
         ]
         .map(t);
         // Winc expands grow boxes only at the top level. Keep tab content below the switcher.
-        let mut nodes = vec![
-            json!({"type":"tabs","id":"tabs","titles":titles,"selected":self.tab,
-            "children":titles.map(|_|json!({"type":"box","children":[]}))}),
-        ];
+        json!({"type":"tabs","id":"tabs","titles":titles,"selected":self.tab,"loading":loading,
+            "children":titles.map(|_|json!({"type":"box","children":[]}))})
+    }
+
+    // Flush a separate frame before the synchronous SVN call. The normal event
+    // render replaces it on both success and error.
+    fn loading(&self) -> Result<()> {
+        let label = [
+            "panel.loading",
+            "log.loading",
+            "sidebar.loadingHistory",
+            "info.loading",
+        ][self.tab];
+        let mut nodes = vec![self.tabs(true)];
+        if matches!(self.tab, 1 | 2) {
+            self.logs[self.tab - 1].toolbar(&mut nodes, self.tab == 2, true);
+        }
+        nodes.push(line(vec![
+            json!({"type":"progress","id":"loading","kind":"spinner"}),
+            text(t(label)),
+        ]));
+        send("winc/render", json!({"page":"svn","nodes":nodes}))
+    }
+
+    fn nodes(&self) -> Vec<Value> {
+        let mut nodes = Vec::new();
+        if self.backend.is_some() {
+            nodes.push(self.tabs(false));
+        }
+        self.root_picker(&mut nodes);
         if self.backend.is_none() {
-            nodes.push(text(t("sidebar.noProject")));
             return nodes;
         }
         if !self.error.is_empty() {
