@@ -38,7 +38,7 @@ cargo run --release --locked --manifest-path native/Cargo.toml --example package
 
 [打包程序](native/examples/package.rs) 编译原生程序，将清单中的启动路径和权限限定到安装包内的程序，按目标系统保留对应快捷键，再用 Winc 校验、打包并逐文件核对。输出位于 `dist/`。macOS 上先用 `rustup target add aarch64-apple-darwin x86_64-apple-darwin` 安装两个编译目标，在上述命令末尾加 `-- --universal` 可生成通用包。macOS 程序采用本机临时签名，未经过 Apple 公证。
 
-手动安装请选择 `winc-svn-plugin-*.zip`。官方列表和 Git 安装使用 `main.binaries` 指定的 `winc-svn-ui-*.zip`，由 Winc 校验大小和 SHA-256 后解压。Winc 0.4.0 请使用手动安装包。加载[源码插件目录](plugins/winc-svn-plugin/)进行开发时，先运行 `cargo install --locked --path native --root plugins/winc-svn-plugin/.winc-bin`。
+从 1.5.0 起，手动安装、官方列表和 Git 安装共用 `winc-svn-plugin-*.zip`。通过官方列表或 Git 安装时，Winc 按 `main.binaries` 校验压缩包大小和 SHA-256，解压到 `.winc-bin` 后启动其中的程序。Winc 0.4.0 请使用手动安装包。加载[源码插件目录](plugins/winc-svn-plugin/)进行开发时，先运行 `cargo install --locked --path native --root plugins/winc-svn-plugin/.winc-bin`。
 
 ```sh
 cargo test --release --locked --manifest-path native/Cargo.toml -- --include-ignored

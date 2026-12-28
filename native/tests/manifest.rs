@@ -87,7 +87,7 @@ fn scoped_process_permissions_and_command_safety() {
                 assert_eq!(
                     binary["url"],
                     format!(
-                        "https://github.com/lizhian/winc-svn-plugin/releases/download/v{version}/winc-svn-ui-{version}-{system}-{suffix}.zip"
+                        "https://github.com/lizhian/winc-svn-plugin/releases/download/v{version}/winc-svn-plugin-{version}-{system}-{suffix}.zip"
                     )
                 );
                 assert!(binary["size"].as_u64().unwrap() > 0);
