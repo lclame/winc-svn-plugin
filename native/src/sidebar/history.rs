@@ -121,16 +121,12 @@ impl History {
             .skip(self.first)
             .take(BATCH)
             .map(|e| {
-                let summary: String = e
-                    .message
-                    .lines()
-                    .next()
-                    .unwrap_or(t("log.noMessage"))
-                    .chars()
-                    .take(180)
-                    .collect();
-                json!({"id":e.revision.to_string(),"text":format!("r{}  {}",e.revision,summary),
-                "detail":e.author,"tooltip":format!("{}  {}\n{}",e.author,e.date,summary)})
+                // Leave tooltip unset so Winc shows text and detail only on overflow.
+                let summary = e.message.lines().next().unwrap_or(t("log.noMessage"));
+                let mut label = format!("r{}  ", e.revision);
+                // Winc 0.4 limits each tree label to 2,000 characters.
+                label.extend(summary.chars().take(2000 - label.len()));
+                json!({"id":e.revision.to_string(),"text":label,"detail":e.author})
             })
             .collect();
         let mut list = if items.is_empty() {
@@ -152,10 +148,10 @@ impl History {
             .iter()
             .find(|e| Some(e.revision) == self.revision)
         {
-            let paths:Vec<_>=e.paths.iter().enumerate().skip(self.path_start).take(BATCH).map(|(i,(action,path,src,rev))|{
-                let tip=if src.is_empty(){path.clone()}else{format!("{path} ← {src}@{rev}")};
-                json!({"id":i.to_string(),"text":format!("{action}  {path}"),"file":path,"tooltip":tip})
-            }).collect();
+            let paths: Vec<_> = e.paths.iter().enumerate().skip(self.path_start).take(BATCH)
+                .map(|(i, (action, path, ..))| {
+                    json!({"id":i.to_string(),"text":format!("{action}  {path}"),"file":path})
+                }).collect();
             let mut details = vec![
                 line(vec![
                     text(&format!("r{}  {}", e.revision, e.author)),

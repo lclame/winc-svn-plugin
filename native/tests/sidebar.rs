@@ -650,3 +650,27 @@ fn local_metadata_changes_recheck_sidebar_availability() {
     host.send("filesChanged", changed);
     assert!(node(&host.render(), "tabs").is_some());
 }
+
+#[test]
+fn clipped_history_rows_use_winc_native_hover_text() {
+    let repo = Repo::new();
+    let name = format!("{}-end.txt", "docs-".repeat(15));
+    repo.write(&name, "new");
+    repo.svn(&["add", "--", &name]);
+    let message = format!("{}-summary-end", "更新部署说明".repeat(38));
+    repo.svn(&["commit", "-m", &message]);
+    let mut host = Host::start(&repo);
+    host.render();
+    let log = host.change("tabs", json!(1));
+    let revision = &node(&log, "revisions").unwrap()["items"][0];
+    let path = &node(&log, "paths").unwrap()["items"][0];
+    // Winc only generates a tip for clipped rows without an explicit tooltip.
+    assert!(revision.get("tooltip").is_none());
+    assert!(revision["text"].as_str().unwrap().ends_with(&message));
+    assert!(revision["detail"].is_string());
+    assert!(path.get("tooltip").is_none());
+    assert!(path["text"].as_str().unwrap().ends_with(&name));
+    let selected = host.change("paths", path["id"].clone());
+    assert_eq!(node(&selected, "paths").unwrap()["selected"], path["id"]);
+    assert!(node(&selected, "path-diff").is_some());
+}
