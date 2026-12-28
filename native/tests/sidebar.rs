@@ -712,7 +712,9 @@ fn clipped_history_rows_use_winc_native_hover_text() {
     repo.write(&name, "new");
     repo.svn(&["add", "--", &name]);
     let message = format!("{}-summary-end", "更新部署说明".repeat(38));
-    repo.svn(&["commit", "-m", &message]);
+    // Windows SVN may convert argv through a non-Unicode system code page.
+    std::fs::write(repo.base.join("message.txt"), &message).unwrap();
+    repo.svn(&["commit", "--encoding", "UTF-8", "-F", "../message.txt"]);
     let mut host = Host::start(&repo);
     host.render();
     let log = host.change("tabs", json!(1));
