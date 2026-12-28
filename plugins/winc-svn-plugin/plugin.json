@@ -3,7 +3,39 @@
   "manifestVersion": 1,
   "type": "code",
   "main": {
-    "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui svn sidebar"
+    "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui svn sidebar",
+    "binaries": {
+      "linux-arm64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.5.0/winc-svn-plugin-1.5.0-linux-arm64.zip",
+        "sha256": "c4f85f6f73fae3b71a0169d01532d7aa6f7d248834dab17e6d8c59c24a4997ba",
+        "size": 651343
+      },
+      "linux-x64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.5.0/winc-svn-plugin-1.5.0-linux-x64.zip",
+        "sha256": "09481e889cf626f5241e5caabcb215de32eeed68280daf3f2f75099dedc95a9b",
+        "size": 687617
+      },
+      "macos-arm64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.5.0/winc-svn-plugin-1.5.0-macos-universal.zip",
+        "sha256": "33ab9ed08c0c655b4d3f731491f9ed2c13f413b6552213cfb8ed64e4741be3fd",
+        "size": 1288846
+      },
+      "macos-x64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.5.0/winc-svn-plugin-1.5.0-macos-universal.zip",
+        "sha256": "33ab9ed08c0c655b4d3f731491f9ed2c13f413b6552213cfb8ed64e4741be3fd",
+        "size": 1288846
+      },
+      "windows-arm64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.5.0/winc-svn-plugin-1.5.0-windows-arm64.zip",
+        "sha256": "cfe3de66eb0328102068c03058584e29d09580919720ec24fa06af45f9be17c6",
+        "size": 561569
+      },
+      "windows-x64": {
+        "url": "https://github.com/lizhian/winc-svn-plugin/releases/download/v1.5.0/winc-svn-plugin-1.5.0-windows-x64.zip",
+        "sha256": "6da98b0365c6d8851c961ddae3257c1019b4466c694cf14d5d6a25055c9281de",
+        "size": 586465
+      }
+    }
   },
   "id": "lizhian.svn",
   "name": "SVN",
