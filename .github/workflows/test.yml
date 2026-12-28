@@ -16,7 +16,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        include:
+          - os: ubuntu-24.04
+            arch: x64
+            sha256: b41f2f9d15b7cf090285f8a7755f0ee30917716e0a0eb7cd38a6a937068a4834
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            sha256: a47736f88c5cccdde5e934e643a658629de4a58f3d2072622b2f2c04d23d7f64
+          - os: windows-2025
+            arch: x64
+            sha256: 04b994681547079e4b1af0cb527ea6e828e75900c58a777a395e724e471e2ada
+          - os: windows-11-arm
+            arch: arm64
+            sha256: 5c623de0228f4b5124c88c9393d2855d6cfe8dac93ab29c7383184696113d484
+          - os: macos-15
+            arch: arm64
+            sha256: 2d034bec7fb9b2d186405eba2094951dbef5a4366c9d8721bf5aafadaa7d5885
     env:
       WINC_RELEASE: https://github.com/DEEIX-AI/Winc/releases/download/v0.4.0
     steps:
@@ -28,8 +43,8 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL --retry 3 "$WINC_RELEASE/Winc-0.4.0-linux-x64.deb" -o winc.deb
-          echo 'b41f2f9d15b7cf090285f8a7755f0ee30917716e0a0eb7cd38a6a937068a4834  winc.deb' | sha256sum -c -
+          curl -fsSL --retry 3 "$WINC_RELEASE/Winc-0.4.0-linux-${{ matrix.arch }}.deb" -o winc.deb
+          echo '${{ matrix.sha256 }}  winc.deb' | sha256sum -c -
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends subversion ./winc.deb
 
@@ -41,8 +56,8 @@ jobs:
           if ((Get-FileHash svn.zip).Hash -ne '98bb798dd6c70cc875b9bdacd600594351cf88f0a39a831a5055df061c871bb5') { throw 'SVN checksum mismatch' }
           Expand-Archive svn.zip -DestinationPath svn
           "$env:RUNNER_TEMP\svn\bin" >> $env:GITHUB_PATH
-          Invoke-WebRequest "$env:WINC_RELEASE/Winc-0.4.0-windows-x64-portable.zip" -OutFile winc.zip
-          if ((Get-FileHash winc.zip).Hash -ne '04b994681547079e4b1af0cb527ea6e828e75900c58a777a395e724e471e2ada') { throw 'Winc checksum mismatch' }
+          Invoke-WebRequest "$env:WINC_RELEASE/Winc-0.4.0-windows-${{ matrix.arch }}-portable.zip" -OutFile winc.zip
+          if ((Get-FileHash winc.zip).Hash -ne '${{ matrix.sha256 }}') { throw 'Winc checksum mismatch' }
           Expand-Archive winc.zip -DestinationPath winc
           "$env:RUNNER_TEMP\winc\bin" >> $env:GITHUB_PATH
 
@@ -51,8 +66,8 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           brew install subversion
-          curl -fsSL --retry 3 "$WINC_RELEASE/Winc-0.4.0-macos-arm64.dmg" -o winc.dmg
-          echo '2d034bec7fb9b2d186405eba2094951dbef5a4366c9d8721bf5aafadaa7d5885  winc.dmg' | shasum -a 256 -c -
+          curl -fsSL --retry 3 "$WINC_RELEASE/Winc-0.4.0-macos-${{ matrix.arch }}.dmg" -o winc.dmg
+          echo '${{ matrix.sha256 }}  winc.dmg' | shasum -a 256 -c -
           hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/winc" winc.dmg
           echo "$RUNNER_TEMP/winc/Winc.app/Contents/MacOS" >> "$GITHUB_PATH"
           echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
@@ -87,9 +102,24 @@ jobs:
         working-directory: native
         run: cargo test --release --locked --test sidebar -- --ignored
 
+      - name: Extract the verified program for registry installs
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          from zipfile import ZipFile
+          package, = Path("dist").glob("winc-svn-plugin-*.zip")
+          assert package.name.endswith("-universal.zip" if "${{ runner.os }}" == "macOS" else "-${{ matrix.arch }}.zip")
+          archive = package.with_name(package.name.replace("winc-svn-plugin-", "winc-svn-ui-"))
+          with ZipFile(package) as source, ZipFile(archive, "w") as output:
+              for item in source.infolist():
+                  if item.filename.startswith("bin/") or item.filename == "LICENSE":
+                      output.writestr(item, source.read(item))
+          PYTHON
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: winc-svn-${{ matrix.os }}
-          path: dist/winc-svn-plugin-*.zip
+          path: dist/winc-svn-*.zip
           if-no-files-found: error
           compression-level: 0
