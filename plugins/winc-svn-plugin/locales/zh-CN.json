@@ -176,6 +176,7 @@
   "script.invalidLogPath": "无法识别日志中的仓库路径。",
   "log.search": "搜索",
   "log.hint": "提交说明、作者、路径或 r版本号",
+  "log.loadingOlder": "正在加载更早记录…",
   "log.older": "加载更早记录",
   "log.revision": "版本",
   "log.summary": "提交说明",

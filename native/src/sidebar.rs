@@ -116,7 +116,7 @@ pub fn run() -> Result<()> {
             Err(e) => page.error = e.to_string(),
         }
         if page.open {
-            send("winc/render", json!({"page":"svn","nodes":page.nodes()}))?;
+            render(page.nodes())?;
             if let Some(id) = page.focus.take()
                 && page.backend.is_some()
             {
@@ -130,6 +130,7 @@ pub fn run() -> Result<()> {
 #[derive(Default)]
 struct Sidebar {
     open: bool,
+    capped_width: bool,
     cancel: Arc<AtomicBool>,
     workspace: workspace::Workspace,
     root: PathBuf,
@@ -150,6 +151,7 @@ impl Sidebar {
     fn workspace(&mut self, place: &Value) {
         *self = Self {
             open: self.open,
+            capped_width: self.capped_width,
             cancel: self.cancel.clone(),
             limit: self.limit,
             ..Self::default()
@@ -234,7 +236,14 @@ impl Sidebar {
                 self.active = p["path"].as_str().map(String::from);
                 return Ok(false);
             }
-            "winc/pageOpened" if p["page"] == "svn" => {
+            "winc/pageOpened" | "winc/pageResized" if p["page"] == "svn" => {
+                // Winc reports the content column width, capped at 1200 in wide mode.
+                let capped = p["width"].as_f64().is_some_and(|w| w >= 1200.0);
+                let changed = self.capped_width != capped;
+                self.capped_width = capped;
+                if method == "winc/pageResized" {
+                    return Ok(changed && self.open && matches!(self.tab, 1 | 2));
+                }
                 self.open = true;
             }
             "winc/pageClosed" => self.open = false,
@@ -367,7 +376,7 @@ impl Sidebar {
             json!({"type":"progress","id":"loading","kind":"spinner"}),
             text(t(label)),
         ]));
-        send("winc/render", json!({"page":"svn","nodes":nodes}))
+        render(nodes)
     }
 
     fn nodes(&self) -> Vec<Value> {
@@ -383,7 +392,7 @@ impl Sidebar {
             nodes.push(json!({"type":"text","tone":"error","text":self.error}));
         }
         match self.tab {
-            1 | 2 => self.logs[self.tab - 1].nodes(&mut nodes, self.tab == 2),
+            1 | 2 => self.logs[self.tab - 1].nodes(&mut nodes, self.tab == 2, self.capped_width),
             3 => {
                 nodes.push(line(vec![
                     text(t("info.title")),
@@ -404,6 +413,13 @@ impl Sidebar {
         }
         nodes
     }
+}
+
+fn render(nodes: Vec<Value>) -> Result<()> {
+    send(
+        "winc/render",
+        json!({"page":"svn","width":"wide","nodes":nodes}),
+    )
 }
 
 fn text(value: &str) -> Value {

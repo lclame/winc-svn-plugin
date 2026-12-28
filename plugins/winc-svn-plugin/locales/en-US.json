@@ -176,6 +176,7 @@
   "script.invalidLogPath": "Unrecognized repository path in the log.",
   "log.search": "Search",
   "log.hint": "Message, author, path or r123",
+  "log.loadingOlder": "Loading older entries…",
   "log.older": "Load older",
   "log.revision": "Revision",
   "log.summary": "Commit message",

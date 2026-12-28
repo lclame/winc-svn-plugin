@@ -96,14 +96,20 @@ impl Host {
     }
 
     fn next_render(&mut self) -> Value {
+        let msg = self.next_page_message();
+        assert_eq!(msg["method"], "winc/render");
+        msg["params"]["nodes"].clone()
+    }
+
+    fn next_page_message(&mut self) -> Value {
         loop {
             let v = self
                 .out
                 .recv_timeout(std::time::Duration::from_secs(12))
                 .expect("expected a Winc response");
-            if v["method"] == "winc/render" {
+            if v["method"] == "winc/render" || v["method"] == "winc/update" {
                 assert_eq!(v["params"]["page"], "svn");
-                return v["params"]["nodes"].clone();
+                return v;
             }
         }
     }
@@ -431,7 +437,17 @@ fn clearing_a_revision_search_restores_the_latest_page() {
     host.send("input", json!({"page":"svn","id":"query","value":""}));
     let latest = host.render();
     assert!(latest.to_string().contains("initial") && node(&latest, "older").is_some());
-    assert!(host.click("older").to_string().contains("r1  init"));
+    let path = node(&latest, "paths").unwrap()["items"][0]["id"].clone();
+    let selected = host.change("paths", path);
+    host.send("click", json!({"page":"svn","id":"older"}));
+    let progress = host.next_page_message();
+    assert_eq!(progress["method"], "winc/update");
+    assert_eq!(progress["params"]["id"], "older");
+    assert_eq!(progress["params"]["node"]["children"][0]["kind"], "spinner");
+    let appended = host.next_render();
+    assert!(appended.to_string().contains("r1  init"));
+    assert_eq!(node(&appended, "details"), node(&selected, "details"));
+    assert!(node(&appended, "older").is_none());
 }
 
 #[test]
@@ -673,4 +689,48 @@ fn clipped_history_rows_use_winc_native_hover_text() {
     let selected = host.change("paths", path["id"].clone());
     assert_eq!(node(&selected, "paths").unwrap()["selected"], path["id"]);
     assert!(node(&selected, "path-diff").is_some());
+}
+
+#[test]
+fn wide_sidebar_keeps_log_trees_in_the_content_column() {
+    let repo = Repo::new();
+    let mut host = Host::start(&repo);
+    host.render();
+    host.send("change", json!({"page":"svn","id":"tabs","value":1}));
+    for _ in 0..2 {
+        let frame = host.next_page_message();
+        assert_eq!(frame["params"]["width"], "wide");
+    }
+    for (width, inset) in [(1200, true), (300, false)] {
+        host.send("pageResized", json!({"page":"svn","width":width}));
+        let nodes = host.next_render();
+        for id in ["commits", "details"] {
+            assert_eq!(node(&nodes, id).unwrap()["style"] == "flush", inset);
+        }
+        assert!(node(&nodes, "revisions").is_some());
+    }
+}
+
+#[test]
+fn older_failure_keeps_entries_and_allows_retry() {
+    let repo = Repo::new();
+    let mut host = Host::start(&repo);
+    host.render();
+    let original = host.change("tabs", json!(1));
+    let admin = repo.wc.join(".svn");
+    let backup = repo.wc.join(".svn-backup");
+    std::fs::rename(&admin, &backup).unwrap();
+    host.send("click", json!({"page":"svn","id":"older"}));
+    assert_eq!(host.next_page_message()["method"], "winc/update");
+    let failed = host.next_render();
+    assert!(failed.to_string().contains("\"tone\":\"error\""));
+    for id in ["revisions", "details", "older"] {
+        assert_eq!(node(&failed, id), node(&original, id));
+    }
+    std::fs::rename(backup, admin).unwrap();
+    host.send("click", json!({"page":"svn","id":"older"}));
+    assert_eq!(host.next_page_message()["method"], "winc/update");
+    let retried = host.next_render();
+    assert!(retried.to_string().contains("r1  init"));
+    assert!(!retried.to_string().contains("\"tone\":\"error\""));
 }

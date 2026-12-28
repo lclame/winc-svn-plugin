@@ -62,7 +62,10 @@ impl History {
         let page: Page = serde_json::from_value(data)?;
         self.entries.extend(page.entries);
         self.more = page.more;
-        self.select(self.revision);
+        // Appending does not invalidate existing selections or the current path page.
+        if !more || self.revision.is_none() {
+            self.select(self.revision);
+        }
         Ok(())
     }
 
@@ -110,7 +113,10 @@ impl History {
         nodes.push(line(controls));
     }
 
-    pub fn nodes(&self, nodes: &mut Vec<Value>, file: bool) {
+    pub fn nodes(&self, nodes: &mut Vec<Value>, file: bool, capped_width: bool) {
+        // A full-width tree bleeds to the sidebar edges even when Winc centers
+        // the content column. Inset both trees at the cap to keep them aligned.
+        let style = capped_width.then_some("flush");
         self.toolbar(nodes, file, false);
         if file && self.target.is_empty() {
             return;
@@ -142,7 +148,9 @@ impl History {
         if self.more && self.first + BATCH >= total {
             list.push(button("older", "log.older"))
         }
-        nodes.push(json!({"type":"box","id":"commits","grow":true,"gap":3,"children":list}));
+        nodes.push(
+            json!({"type":"box","id":"commits","style":style,"grow":true,"gap":3,"children":list}),
+        );
         if let Some(e) = self
             .entries
             .iter()
@@ -178,14 +186,25 @@ impl History {
                 details.push(button("path-diff", "action.diff-selected"));
             }
             nodes.push(json!({"type":"separator","bleed":true}));
-            nodes.push(json!({"type":"box","id":"details","grow":true,"gap":4,"children":details}));
+            nodes.push(json!({"type":"box","id":"details","style":style,"grow":true,"gap":4,"children":details}));
         }
     }
 }
 
 impl Sidebar {
     pub(super) fn load_history(&mut self, more: bool) -> Result<()> {
-        self.loading()?;
+        if more {
+            let progress = line(vec![
+                json!({"type":"progress","id":"loading-older","kind":"spinner"}),
+                text(t("log.loadingOlder")),
+            ]);
+            send(
+                "winc/update",
+                json!({"page":"svn","width":"wide","id":"older","node":progress}),
+            )?;
+        } else {
+            self.loading()?;
+        }
         self.logs[self.tab - 1].load(&self.root, self.limit, more, &self.cancel)
     }
 
@@ -204,6 +223,9 @@ impl Sidebar {
                 }
             }
             ("winc/click", "search" | "older" | "refresh") => {
+                if id == "older" && !h.more {
+                    return Ok(false);
+                }
                 if id != "older" {
                     h.search = h.query.clone()
                 }
