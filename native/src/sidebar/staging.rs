@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Default, Deserialize)]
-pub(super) struct Changes {
+struct Changes {
     location: String,
     groups: Vec<Group>,
 }
@@ -95,7 +95,6 @@ pub(super) struct Stage {
     scope: String,
 }
 
-const PAGE: usize = 250;
 impl Stage {
     fn files(&self) -> impl Iterator<Item = &File> {
         self.data.groups.iter().flat_map(|g| &g.files)
@@ -124,10 +123,7 @@ impl Stage {
                 options.push((format!("@{}", f.row.2.replace('%', "%25")), g.title.clone()));
             }
         }
-        for f in self
-            .files()
-            .filter(|f| matches!(f.row.1.as_str(), "M" | "A" | "R" | "D"))
-        {
+        for f in self.files().filter(|f| svn::tracked(&f.row.1)) {
             options.push((
                 format!("./{}", f.row.0.replace('%', "%25")),
                 f.row.0.clone(),
@@ -174,7 +170,7 @@ impl Stage {
             let n = if collapsed { 0 } else { group.files.len() };
             let start = pos;
             pos += n + 1;
-            if pos <= self.offset || start >= self.offset + PAGE {
+            if pos <= self.offset || start >= self.offset + BATCH {
                 continue;
             }
             let mut eligible = group.files.iter().filter(|f| f.checkable).peekable();
@@ -187,7 +183,7 @@ impl Stage {
             ]));
             if !collapsed {
                 for (i, file) in group.files.iter().enumerate() {
-                    if (self.offset..self.offset + PAGE).contains(&(start + 1 + i)) {
+                    if (self.offset..self.offset + BATCH).contains(&(start + 1 + i)) {
                         rows.push(file.node(file.row.0 == self.selected))
                     }
                 }
@@ -201,8 +197,8 @@ impl Stage {
             })))
         }
         nodes.push(json!({"type":"box","id":"files","grow":true,"gap":2,"children":rows}));
-        if pos > PAGE {
-            nodes.push(pager(self.offset > 0, self.offset + PAGE < pos));
+        if pos > BATCH {
+            nodes.push(page_controls("files", self.offset, pos));
         }
         let total = self.files().count();
         let n = self.files().filter(|f| f.checked()).count();
@@ -246,6 +242,13 @@ impl Sidebar {
         self.stage.replace(data)
     }
 
+    fn write_changes(&mut self, request: Value) -> Result<Value> {
+        self.request(request).inspect_err(|_| {
+            // SVN may have finished add/delete before the changelist update failed.
+            let _ = self.refresh(true);
+        })
+    }
+
     pub(super) fn stage_event(&mut self, method: &str, p: &Value) -> Result<bool> {
         let id = p["id"].as_str().unwrap_or_default();
         let value = &p["value"];
@@ -253,7 +256,7 @@ impl Sidebar {
             if method == "winc/click" && id == "confirm" {
                 let (_, request) = self.stage.pending.take().unwrap();
                 if request["op"] == "commit" {
-                    let result = self.request(request)?;
+                    let result = self.write_changes(request)?;
                     self.stage.message.clear();
                     self.stage.scope.clear();
                     self.stage.advanced = false;
@@ -265,7 +268,7 @@ impl Sidebar {
                     send("winc/notify", json!({"message":result}))?;
                     self.refresh(true)?;
                 } else {
-                    let data = self.request(request)?;
+                    let data = self.write_changes(request)?;
                     self.stage.replace(data)?;
                 }
             } else if method == "winc/click" && id == "cancel" {
@@ -296,8 +299,10 @@ impl Sidebar {
                 show_patch(patch)?;
             }
             ("winc/click", "refresh") => self.refresh(true)?,
-            ("winc/click", "prev") => self.stage.offset = self.stage.offset.saturating_sub(PAGE),
-            ("winc/click", "next") => self.stage.offset += PAGE,
+            ("winc/click", "prev-files") => {
+                self.stage.offset = self.stage.offset.saturating_sub(BATCH)
+            }
+            ("winc/click", "next-files") => self.stage.offset += BATCH,
             ("winc/click", "commit") | ("winc/submit", "message") => {
                 let paths = self.request(
                     json!({"op":"prepare","scope":self.stage.scope(),"message":self.stage.message}),
@@ -320,9 +325,7 @@ impl Sidebar {
                     Some(0 | 1) => {
                         let on = value == 0;
                         let rows = selection(
-                            self.stage.files().filter(|f| {
-                                !on || matches!(f.row.1.as_str(), "M" | "A" | "D" | "R")
-                            }),
+                            self.stage.files().filter(|f| !on || svn::tracked(&f.row.1)),
                             on,
                         );
                         self.apply_selection(rows, on)?;
@@ -420,25 +423,40 @@ impl Sidebar {
                 } else {
                     json!({"path":full})
                 };
-                if let Ok(text) = std::str::from_utf8(&base)
+                // Winc limits the entire encoded showDiff request to 1 MiB.
+                const LIMIT: usize = 1 << 20;
+                if base.len() < LIMIT
+                    && let Ok(text) = std::str::from_utf8(&base)
                     && !text.contains('\0')
-                    && text.len() < 4 * 1024 * 1024
                 {
-                    rpc(
+                    let body = rpc_body(
                         "winc/showDiff",
-                        json!({"id":"svn-working","title":path,"left":{"text":text,"title":format!("BASE · {path}")},"right":right}),
-                    )?;
-                } else {
-                    // The CLI handles binary data and owns the temp file until the tab closes.
-                    std::thread::spawn(move || {
-                        if let Err(err) = svn::dispatch(&svn, &["compare", &path, "BASE"]) {
-                            let _ = send(
-                                "winc/notify",
-                                json!({"message":err.to_string(),"level":"error"}),
-                            );
-                        }
-                    });
+                        json!({
+                            "id":"svn-working","title":path,
+                            "left":{"text":text,"title":format!("BASE · {path}")},"right":right
+                        }),
+                    );
+                    if body.len() <= LIMIT {
+                        return frame(body);
+                    }
                 }
+                // A separate helper owns the temporary BASE until --wait returns,
+                // even when the plugin is disabled with the diff still open.
+                let child = std::process::Command::new(std::env::current_exe()?)
+                    .current_dir(&self.root)
+                    .args(["svn", "compare", &path, "BASE"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()?;
+                std::thread::spawn(move || {
+                    let error = match child.wait_with_output() {
+                        Ok(out) if out.status.success() => return,
+                        Ok(out) => String::from_utf8_lossy(&out.stderr).into_owned(),
+                        Err(e) => e.to_string(),
+                    };
+                    let _ = send("winc/notify", json!({"message":error,"level":"error"}));
+                });
             }
             "merge" => {
                 svn::dispatch(&svn, &["merge", &path])?;
@@ -459,7 +477,7 @@ impl Sidebar {
         Ok(())
     }
 
-    pub fn compare(&mut self, row: Row) -> Result<()> {
+    pub(super) fn compare(&mut self, row: Row) -> Result<()> {
         self.file_action("compare", row)
     }
 
@@ -479,7 +497,7 @@ impl Sidebar {
             }
         }
         if warning.is_empty() {
-            let data = self.request(request)?;
+            let data = self.write_changes(request)?;
             self.stage.replace(data)?;
         } else {
             ensure!(warning.chars().count() <= 100_000, t("sidebar.tooLarge"));
@@ -520,7 +538,7 @@ impl Stage {
                 }
             })
             .sum::<usize>();
-        self.offset = self.offset.min(n.saturating_sub(1) / PAGE * PAGE);
+        self.offset = self.offset.min(n.saturating_sub(1) / BATCH * BATCH);
         Ok(())
     }
 }

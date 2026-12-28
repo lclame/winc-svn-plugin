@@ -18,6 +18,8 @@ pub(super) struct History {
     more: bool,
     revision: Option<u64>,
     path: Option<usize>,
+    first: usize,
+    path_start: usize,
 }
 
 impl History {
@@ -30,7 +32,13 @@ impl History {
             ..Default::default()
         }
     }
-    pub fn load(&mut self, root: &std::path::Path, limit: usize, more: bool) -> Result<()> {
+    pub fn load(
+        &mut self,
+        root: &std::path::Path,
+        limit: usize,
+        more: bool,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
         let before = more
             .then(|| self.entries.last().map(|e| e.revision))
             .flatten();
@@ -45,8 +53,12 @@ impl History {
         }
         let data = self.backend.as_mut().context(t("log.failed"))?.handle(
             json!({"op":"log","before":before,"query":self.search}),
-            &AtomicBool::new(false),
+            cancel,
         )?;
+        if cancel.load(Ordering::Relaxed) {
+            self.backend = None;
+            return Ok(());
+        }
         let page: Page = serde_json::from_value(data)?;
         self.entries.extend(page.entries);
         self.more = page.more;
@@ -64,11 +76,14 @@ impl History {
     }
 
     fn select(&mut self, rev: Option<u64>) {
-        let entry = self
+        let (index, entry) = self
             .visible()
-            .find(|e| Some(e.revision) == rev)
-            .or_else(|| self.visible().next());
+            .enumerate()
+            .find(|(_, e)| Some(e.revision) == rev)
+            .map_or_else(|| (0, self.visible().next()), |(i, e)| (i, Some(e)));
         (self.path, self.revision) = (entry.and_then(|e| e.selected), entry.map(|e| e.revision));
+        self.first = index / BATCH * BATCH;
+        self.path_start = self.path.unwrap_or_default() / BATCH * BATCH;
     }
 
     pub fn nodes(&self, nodes: &mut Vec<Value>, file: bool) {
@@ -85,12 +100,31 @@ impl History {
                 return;
             }
         }
-        nodes.push(line(vec![json!({"type":"input","id":if file{"file-query"}else{"query"},"value":self.query,"placeholder":t("log.hint"),"tooltip":t("log.enter")}),
-            icon("search","log.search","search"),icon("refresh","panel.refresh","refresh")]));
-        let items:Vec<_>=self.visible().map(|e|{
-            json!({"id":e.revision.to_string(),"text":format!("r{}  {}",e.revision,e.message.lines().next().unwrap_or(t("log.noMessage"))),
-                "detail":e.author,"tooltip":format!("{}  {}\n{}",e.author,e.date,e.message)})
-        }).collect();
+        let input = if file { "file-query" } else { "query" };
+        nodes.push(line(vec![
+            json!({"type":"input","id":input,"value":self.query,
+                   "placeholder":t("log.hint"),"tooltip":t("log.enter")}),
+            icon("search", "log.search", "search"),
+            icon("refresh", "panel.refresh", "refresh"),
+        ]));
+        let total = self.visible().count();
+        let items: Vec<_> = self
+            .visible()
+            .skip(self.first)
+            .take(BATCH)
+            .map(|e| {
+                let summary: String = e
+                    .message
+                    .lines()
+                    .next()
+                    .unwrap_or(t("log.noMessage"))
+                    .chars()
+                    .take(180)
+                    .collect();
+                json!({"id":e.revision.to_string(),"text":format!("r{}  {}",e.revision,summary),
+                "detail":e.author,"tooltip":format!("{}  {}\n{}",e.author,e.date,summary)})
+            })
+            .collect();
         let mut list = if items.is_empty() {
             vec![text(t("log.empty"))]
         } else {
@@ -98,7 +132,10 @@ impl History {
                 json!({"type":"tree","id":"revisions","items":items,"selected":self.revision.map(|r|r.to_string())}),
             ]
         };
-        if self.more {
+        if total > BATCH {
+            list.insert(0, page_controls("revisions", self.first, total));
+        }
+        if self.more && self.first + BATCH >= total {
             list.push(button("older", "log.older"))
         }
         nodes.push(json!({"type":"box","id":"commits","grow":true,"gap":3,"children":list}));
@@ -107,7 +144,7 @@ impl History {
             .iter()
             .find(|e| Some(e.revision) == self.revision)
         {
-            let paths:Vec<_>=e.paths.iter().enumerate().map(|(i,(action,path,src,rev))|{
+            let paths:Vec<_>=e.paths.iter().enumerate().skip(self.path_start).take(BATCH).map(|(i,(action,path,src,rev))|{
                 let tip=if src.is_empty(){path.clone()}else{format!("{path} ← {src}@{rev}")};
                 json!({"id":i.to_string(),"text":format!("{action}  {path}"),"file":path,"tooltip":tip})
             }).collect();
@@ -121,6 +158,12 @@ impl History {
                 text(&t("log.paths").replace("{count}", &paths.len().to_string())),
                 json!({"type":"tree","id":"paths","items":paths,"selected":self.path.map(|i|i.to_string())}),
             ];
+            if e.paths.len() > BATCH {
+                details.insert(
+                    details.len() - 1,
+                    page_controls("paths", self.path_start, e.paths.len()),
+                );
+            }
             if let Some(i) = self.path
                 && let Some((_, path, src, rev)) = e.paths.get(i)
             {
@@ -144,18 +187,43 @@ impl Sidebar {
         match (method, id) {
             ("winc/input" | "winc/submit", "query" | "file-query") => {
                 h.query = value.into();
-                if method == "winc/input" {
+                if method == "winc/input" && (!h.query.is_empty() || h.search.is_empty()) {
                     h.select(h.revision)
                 } else {
                     h.search = h.query.clone();
-                    h.load(&self.root, self.limit, false)?;
+                    h.load(&self.root, self.limit, false, &self.cancel)?;
                 }
             }
             ("winc/click", "search" | "older" | "refresh") => {
-                if id == "search" {
+                if id != "older" {
                     h.search = h.query.clone()
                 }
-                h.load(&self.root, self.limit, id == "older")?;
+                h.load(&self.root, self.limit, id == "older", &self.cancel)?;
+            }
+            ("winc/click", "prev-revisions" | "next-revisions") => {
+                let start = if id == "prev-revisions" {
+                    h.first.saturating_sub(BATCH)
+                } else {
+                    h.first + BATCH
+                };
+                let rev = h.visible().nth(start).map(|e| e.revision);
+                if rev.is_some() {
+                    h.select(rev);
+                }
+            }
+            ("winc/click", "prev-paths" | "next-paths") => {
+                let start = if id == "prev-paths" {
+                    h.path_start.saturating_sub(BATCH)
+                } else {
+                    h.path_start + BATCH
+                };
+                if h.entries
+                    .iter()
+                    .any(|e| Some(e.revision) == h.revision && start < e.paths.len())
+                {
+                    h.path_start = start;
+                    h.path = Some(start);
+                }
             }
             ("winc/change", "revisions") => h.select(value.parse().ok()),
             ("winc/change", "paths") => h.path = value.parse().ok(),

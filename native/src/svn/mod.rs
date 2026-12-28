@@ -9,7 +9,7 @@ mod tests;
 #[cfg(windows)]
 mod windows;
 
-pub use changes::{Row, STAGED};
+pub use changes::{Row, STAGED, tracked};
 pub use commands::dispatch;
 pub use log::Entry;
 pub use panel::Backend;

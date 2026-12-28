@@ -402,3 +402,100 @@ fn file_history_rejects_outside_and_metadata_paths_without_reusing_the_previous_
         assert!(!error.to_string().contains("initial"));
     }
 }
+
+#[test]
+fn clearing_a_revision_search_restores_the_latest_page() {
+    let repo = Repo::new();
+    let mut host = Host::start(&repo);
+    host.render();
+    host.change("tabs", json!(1));
+    host.send("submit", json!({"page":"svn","id":"query","value":"r1"}));
+    assert!(!host.render().to_string().contains("initial"));
+    host.send("input", json!({"page":"svn","id":"query","value":""}));
+    let latest = host.render();
+    assert!(latest.to_string().contains("initial") && node(&latest, "older").is_some());
+    assert!(host.click("older").to_string().contains("r1  init"));
+}
+
+#[test]
+fn rejected_stage_rereads_the_working_copy() {
+    let repo = Repo::new();
+    repo.write("other.txt", "working");
+    let mut host = Host::start(&repo);
+    let view = host.render();
+    let id = node(&view, "files").unwrap()["children"][0]["children"][0]["id"]
+        .as_str()
+        .unwrap();
+    repo.svn(&["changelist", "different group", "other.txt"]);
+    let view = host.change(id, json!(true));
+    assert!(view.to_string().contains("different group"));
+    assert!(view.to_string().contains("\"tone\":\"error\""));
+}
+
+#[cfg(unix)]
+#[test]
+fn escaped_diff_over_one_mib_keeps_its_base_until_editor_close() {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    let repo = Repo::new();
+    repo.write("other.txt", &"\"".repeat(550_000));
+    repo.svn(&["commit", "-m", "large base"]);
+    repo.write("other.txt", "new");
+    let fake = repo.bin.join("winc");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+printf '%s' "$3" > "$4.base"
+i=0
+while test ! -e "$4.close" && test "$i" -lt 120; do /bin/sleep 0.1; i=$((i+1)); done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut host = Host::start(&repo);
+    let view = host.render();
+    let row = &node(&view, "files").unwrap()["children"][1]["children"][1];
+    host.click(row["id"].as_str().unwrap());
+    let start = Instant::now();
+    let read = repo.wc.join("other.txt.base");
+    while !read.exists() {
+        if let Ok(v) = host.out.recv_timeout(Duration::from_millis(50)) {
+            assert_ne!(v["method"], "winc/showDiff", "oversized frame")
+        }
+        assert!(start.elapsed() < Duration::from_secs(8));
+    }
+    drop(host);
+    let base = std::path::PathBuf::from(fs::read_to_string(read).unwrap());
+    assert!(base.is_file());
+    repo.write("other.txt.close", "");
+    while base.exists() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn long_revision_lists_paths_in_reachable_batches() {
+    let repo = Repo::new();
+    std::fs::create_dir(repo.wc.join("many")).unwrap();
+    for i in 0..260 {
+        repo.write(&format!("many/item{i:03}.txt"), "sample");
+    }
+    repo.svn(&["add", "many"]);
+    repo.svn(&["commit", "-m", "batch"]);
+    let mut host = Host::start(&repo);
+    host.render();
+    let first = host.change("tabs", json!(1));
+    assert!(node(&first, "next-paths").is_some());
+    let last = host.click("next-paths");
+    assert!(
+        node(&last, "paths")
+            .unwrap()
+            .to_string()
+            .contains("item259.txt")
+    );
+    assert!(node(&last, "prev-paths").is_some());
+}

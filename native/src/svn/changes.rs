@@ -10,7 +10,7 @@ pub const STAGED: &str = "winc-staged";
 pub type Row = (String, String, String);
 pub(super) type Scope = Vec<(String, String)>;
 
-pub(super) fn tracked(code: &str) -> bool {
+pub fn tracked(code: &str) -> bool {
     matches!(code, "M" | "A" | "D" | "R")
 }
 

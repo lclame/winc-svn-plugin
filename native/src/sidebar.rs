@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -34,16 +35,16 @@ fn read(input: &mut impl BufRead) -> Result<Option<Value>> {
 }
 
 fn send(method: &str, params: Value) -> Result<()> {
-    frame(json!({"jsonrpc":"2.0","method":method,"params":params}))
+    frame(json!({"jsonrpc":"2.0","method":method,"params":params}).to_string())
+}
+fn rpc_body(method: &str, params: Value) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    json!({"jsonrpc":"2.0","method":method,"params":params,"id":NEXT.fetch_add(1,Ordering::Relaxed)}).to_string()
 }
 fn rpc(method: &str, params: Value) -> Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    frame(
-        json!({"jsonrpc":"2.0","method":method,"params":params,"id":NEXT.fetch_add(1,Ordering::Relaxed)}),
-    )
+    frame(rpc_body(method, params))
 }
-fn frame(msg: Value) -> Result<()> {
-    let body = msg.to_string();
+fn frame(body: String) -> Result<()> {
     let mut out = io::stdout().lock();
     write!(out, "Content-Length: {}\r\n\r\n{body}", body.len())?;
     out.flush()?;
@@ -55,10 +56,23 @@ pub fn run() -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(64);
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
+        let mut cancel = Arc::new(AtomicBool::new(false));
         loop {
             let msg = read(&mut input);
             let done = !matches!(msg, Ok(Some(_)));
-            if tx.send(msg).is_err() || done {
+            // Windows may need to scan many log pages for a Unicode search.
+            // Superseding requests must interrupt that scan even while the worker is busy.
+            let superseded = matches!(&msg, Ok(Some(m)) if match m["method"].as_str(){
+                Some("winc/exit" | "winc/workspaceChanged" | "winc/pageClosed" | "winc/action" | "winc/submit")=>true,
+                Some("winc/change")=>m["params"]["id"]=="tabs",
+                Some("winc/click")=>m["params"]["id"]=="search",
+                _=>false,
+            });
+            if done || superseded {
+                cancel.store(true, Ordering::Relaxed);
+                cancel = Arc::new(AtomicBool::new(false));
+            }
+            if tx.send((msg, cancel.clone())).is_err() || done {
                 break;
             }
         }
@@ -68,7 +82,7 @@ pub fn run() -> Result<()> {
         // A double click opens the file without leaving an unwanted diff behind.
         let message = if let Some((deadline, _)) = &page.preview {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(msg) => msg?,
+                Ok(msg) => msg,
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
                     let (_, row) = page.preview.take().unwrap();
@@ -82,9 +96,11 @@ pub fn run() -> Result<()> {
                 }
             }
         } else {
-            rx.recv()??
+            rx.recv()?
         };
-        let Some(msg) = message else { break };
+        let (message, cancel) = message;
+        page.cancel = cancel;
+        let Some(msg) = message? else { break };
         if let Some(err) = msg["error"]["message"].as_str() {
             send("winc/notify", json!({"message":err,"level":"error"}))?;
             continue;
@@ -113,6 +129,7 @@ pub fn run() -> Result<()> {
 #[derive(Default)]
 struct Sidebar {
     open: bool,
+    cancel: Arc<AtomicBool>,
     root: PathBuf,
     limit: usize,
     backend: Option<Backend>,
@@ -132,6 +149,7 @@ impl Sidebar {
         let root = PathBuf::from(place["path"].as_str().unwrap_or_default());
         *self = Self {
             open: self.open,
+            cancel: self.cancel.clone(),
             limit: self.limit,
             root,
             ..Self::default()
@@ -187,7 +205,7 @@ impl Sidebar {
                     *h = history::History::new(target);
                 }
                 if h.unloaded() {
-                    h.load(&self.root, self.limit, false)?
+                    h.load(&self.root, self.limit, false, &self.cancel)?
                 }
             }
             3 => {
@@ -315,6 +333,7 @@ impl Sidebar {
             "sidebar.info",
         ]
         .map(t);
+        // Winc expands grow boxes only at the top level. Keep tab content below the switcher.
         let mut nodes = vec![
             json!({"type":"tabs","id":"tabs","titles":titles,"selected":self.tab,
             "children":titles.map(|_|json!({"type":"box","children":[]}))}),
@@ -368,10 +387,19 @@ fn icon(id: &str, key: &'static str, name: &str) -> Value {
 fn menu(id: &str, options: Vec<&str>) -> Value {
     json!({"type":"select","id":id,"kind":"menu","icon":"winc:list","compact":true,"tooltip":t("ui.more"),"options":options})
 }
-fn pager(prev: bool, next: bool) -> Value {
+// Winc applies node and text budgets to the entire page, including both history trees.
+const BATCH: usize = 250;
+
+fn page_controls(kind: &str, offset: usize, len: usize) -> Value {
     line(vec![
-        json!({"type":"button","id":"prev","text":"‹","disabled":!prev}),
-        json!({"type":"button","id":"next","text":"›","disabled":!next}),
+        json!({"type":"button","text":"‹","id":format!("prev-{kind}"),"disabled":offset==0}),
+        text(&format!(
+            "{}–{} / {}",
+            offset + 1,
+            (offset + BATCH).min(len),
+            len
+        )),
+        json!({"type":"button","text":"›","id":format!("next-{kind}"),"disabled":offset+BATCH>=len}),
     ])
 }
 
@@ -379,6 +407,11 @@ fn pager(prev: bool, next: bool) -> Value {
 fn show_patch(patch: Value) -> Result<()> {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(crate::tools::executable("winc").context(t("requires.winc"))?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
     cmd.arg("-").stdin(Stdio::piped()).stdout(Stdio::null());
     let mut child = cmd.spawn()?;
     let written = child
