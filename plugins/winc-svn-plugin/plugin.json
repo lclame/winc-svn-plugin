@@ -52,7 +52,7 @@
     {"program": "svn", "message": "%requires.svn%", "url": "https://subversion.apache.org/packages.html"}
   ],
   "contributes": {
-    "pages": [{"id": "svn", "title": "SVN", "where": "sidebar", "icon": "svn.svg"}],
+    "pages": [{"id": "svn", "title": "SVN", "where": "sidebar", "icon": "svn.svg", "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"]}}],
     "settings": [
       {
         "key": "messageLanguage",

@@ -159,6 +159,14 @@ fn scoped_process_permissions_and_command_safety() {
     );
     assert!(commands.iter().all(|c| c["args"][1] != "panel"));
     let buttons = items(ui, "buttons");
+    let sidebar = buttons
+        .iter()
+        .find(|b| b["command"] == "page:lizhian.svn.svn")
+        .unwrap();
+    assert_eq!(
+        ui["pages"][0]["when"],
+        json!({"projectFiles": sidebar["when"]["projectFiles"]})
+    );
     let status: Vec<_> = buttons
         .iter()
         .filter(|b| b["where"] == "statusBar")

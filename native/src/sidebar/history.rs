@@ -171,14 +171,14 @@ impl History {
         current.as_object_mut().unwrap().remove("mark");
         let mut rows = Vec::new();
         if !before.is_empty() {
-            rows.push(json!({"type":"tree","id":"paths-before","items":before}));
+            rows.push(json!({"type":"tree","scrollX":true,"id":"paths-before","items":before}));
         }
         rows.push(line(vec![
-            json!({"type":"tree","id":"path-loading","selected":current["id"],"items":[current]}),
+            json!({"type":"tree","scrollX":true,"id":"path-loading","selected":current["id"],"items":[current]}),
             json!({"type":"progress","id":"compare-loading","kind":"spinner"}),
         ]));
         if !after.is_empty() {
-            rows.push(json!({"type":"tree","id":"paths-after","items":after}));
+            rows.push(json!({"type":"tree","scrollX":true,"id":"paths-after","items":after}));
         }
         send(
             "winc/update",
@@ -285,7 +285,7 @@ impl History {
             vec![text(t("log.empty"))]
         } else {
             vec![
-                json!({"type":"tree","id":"revisions","items":items,"selected":self.revision.map(|r|r.to_string())}),
+                json!({"type":"tree","scrollX":true,"id":"revisions","items":items,"selected":self.revision.map(|r|r.to_string())}),
             ]
         };
         if total > BATCH {
@@ -329,7 +329,7 @@ impl History {
                 // Winc uses a different left origin for full-width trees. Reserve
                 // one pixel on the right so adding a spinner never changes it.
                 json!({"type":"box","direction":"row","gap":0,"children":[
-                    {"type":"tree","id":"paths","items":paths,"selected":self.path.map(|i|format!("{}:{i}",e.revision))},
+                    {"type":"tree","scrollX":true,"id":"paths","items":paths,"selected":self.path.map(|i|format!("{}:{i}",e.revision))},
                     spacer(1)
                 ]}),
             ];

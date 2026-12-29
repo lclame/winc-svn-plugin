@@ -7,7 +7,7 @@
 1. 准备 Winc 0.4.0 或更高版本、Subversion CLI 和 Winc 命令行工具。运行 `svn --version --quiet` 和 `winc --version` 检查。
 2. 从 [GitHub Releases](https://github.com/lizhian/winc-svn-plugin/releases) 或[三平台构建记录](https://github.com/lizhian/winc-svn-plugin/actions/workflows/test.yml) 获取对应平台的插件 ZIP。使用构建产物时先解开外层压缩包。升级前请保存旧窗口中的草稿并关闭旧窗口。
 3. 在「设置 → 插件 → 添加插件」安装插件 ZIP，核对程序和工作区文件权限后启用。包内含 `winc-svn-ui`，无需另装运行时。
-4. 打开本地工作副本、其中的已版本化目录或包含工作副本的上级目录，点击侧边栏顶部的 SVN 图标。快捷键可用时也可按 `⌘0`（Windows、Linux 用 `Alt+0`）。首次检出可通过命令面板运行「SVN：检出仓库」。
+4. 打开本地工作副本根目录或包含工作副本的上级目录，点击侧边栏顶部的 SVN 图标。快捷键可用时也可按 `⌘0`（Windows、Linux 用 `Alt+0`）。首次检出可通过命令面板运行「SVN：检出仓库」。
 
 | 标签 | 用法 |
 | --- | --- |
@@ -21,6 +21,8 @@
 **提交前请保存文件。** SVN 暂存记录路径，提交会将这些文件当前已保存的内容直接写入仓库。按 `⌘Enter` / `Ctrl+Enter` 核对具体路径，再点「确认」。切换标签保留草稿，关闭 Winc 或更换工作副本前请另行保存。
 
 若上级目录下有多个工作副本，请先在侧边栏选择目标。插件按工作副本分别保留草稿。打开已版本化子目录时，操作仅覆盖打开的目录。
+
+支持插件协议 revision 48 的 Winc 可在「日志」和「历史」中分别横向滚动提交列表和改动路径。Winc 在项目根目录和下六层查找 `.svn/wc.db`，最多检查 256 个目录。未找到时，Winc 会自动隐藏 SVN 侧栏图标。直接打开工作副本内的子目录时，Winc 无法向上查找，请改为打开工作副本根目录。
 
 Winc 0.4.0 会为已启用插件固定注册侧边栏图标。普通目录下不会显示 SVN 操作和标签。若要在某项目中连图标一起隐藏，可在该项目的 `.winc/config.json` 中将 `plugins.active` 下的 `lizhian.svn` 设为 `false`。
 

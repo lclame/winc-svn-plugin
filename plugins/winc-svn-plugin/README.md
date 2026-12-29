@@ -26,7 +26,9 @@ To start a new working copy, use **Check out repository** and enter the URL, par
 
 The sidebar recognizes a working copy, a versioned subdirectory or a parent containing working copies. Operations stay within the opened subtree. Discovery skips symbolic links and stops at each working copy. A single match opens automatically. For multiple matches, choose a working copy first. Each keeps its own draft.
 
-Winc 0.4.0 always registers the sidebar icon while the plugin is enabled. Outside working copies the view shows only a notice. To hide the icon for a specific project, merge `{"plugins":{"active":{"lizhian.svn":false}}}` into its `.winc/config.json`. Winc checks up to 256 directories for toolbar and shortcut conditions. Sidebar actions match working copies up to six levels below the project. Use the SVN icon for deeper or interior directories. Commands that run directly at the project root still require `.svn` there.
+With Winc plugin protocol revision 48, scroll the revision and changed-path lists independently in Log and History using a trackpad, Shift + wheel or the scrollbar. Winc shows the SVN icon only when it finds `.svn/wc.db` at the project root or up to six levels below it. Winc checks at most 256 directories and cannot search ancestors. If the icon is missing in a versioned subdirectory, open the working copy root.
+
+Winc 0.4.0 always registers the sidebar icon while the plugin is enabled. Outside working copies the view shows only a notice. To hide the icon for a specific project, merge `{"plugins":{"active":{"lizhian.svn":false}}}` into its `.winc/config.json`. Winc checks up to 256 directories for toolbar and shortcut conditions. Sidebar actions match working copies up to six levels below the project. On Winc 0.4.0, use the SVN icon for deeper or interior directories. Commands that run directly at the project root still require `.svn` there.
 
 Click the SVN view icon or use ⌘0 / Alt+0. In Winc 0.4.0, plugin actions can select a tab inside the sidebar but cannot bring it forward over the file tree. Show SVN first or reopen it after invoking an action. Disable Git shortcuts in mixed projects if needed.
 

@@ -172,6 +172,14 @@ impl Host {
         assert_eq!(msg["method"], "winc/update");
         assert_eq!(msg["params"]["id"], "paths");
         let rows = msg["params"]["node"]["children"].as_array().unwrap();
+        for tree in rows {
+            let tree = if tree["direction"] == "row" {
+                &tree["children"][0]
+            } else {
+                tree
+            };
+            assert_eq!(tree["scrollX"], true);
+        }
         let row = rows.iter().find(|row| row["direction"] == "row").unwrap();
         assert_eq!(row["children"][0]["selected"], *item);
         assert_eq!(row["children"][0]["items"].as_array().unwrap().len(), 1);
@@ -367,7 +375,9 @@ fn packaged_entry_speaks_the_sidebar_protocol() {
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS
     );
-    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist");
+    let dist = std::env::var_os("WINC_SVN_DIST")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist"));
     let zip = std::fs::read_dir(dist)
         .unwrap()
         .flatten()
@@ -395,6 +405,10 @@ fn packaged_entry_speaks_the_sidebar_protocol() {
     assert_eq!(m["permissions"][0]["command"], exe);
     let mut host = Host::launch(&repo, &dir.join(relative));
     assert!(host.render().to_string().contains("^/trunk"));
+    let log = host.change("tabs", json!(1));
+    for id in ["revisions", "paths"] {
+        assert_eq!(node(&log, id).unwrap()["scrollX"], true);
+    }
 }
 
 #[cfg(unix)]
@@ -828,6 +842,9 @@ fn log_and_history_compare_committed_snapshots_in_the_editor() {
     host.send("activeEditorChanged", json!({"path":repo.wc.join(FILE)}));
     for tab in [1, 2] {
         let view = host.change("tabs", json!(tab));
+        for id in ["revisions", "paths"] {
+            assert_eq!(node(&view, id).unwrap()["scrollX"], true, "{id}");
+        }
         let path = &node(&view, "paths").unwrap()["items"][0];
         let details = &node(&view, "details").unwrap()["children"];
         assert_eq!(details[0]["text"], "edit");
