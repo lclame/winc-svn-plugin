@@ -35,8 +35,8 @@ pub(crate) struct Remote {
     pub epoch: u64,
 }
 
-// Winc decodes process stdout as UTF-8. Retry only a lossy BASE read,
-// before any bytes are lost. The manifest pins the entire isolated script.
+// Winc decodes process stdout as UTF-8. Retry lossy BASE and fixed-revision
+// reads on the host. The manifest pins the entire isolated script.
 #[derive(Debug)]
 pub(super) struct LossyCat;
 impl std::fmt::Display for LossyCat {
@@ -46,12 +46,20 @@ impl std::fmt::Display for LossyCat {
 }
 impl std::error::Error for LossyCat {}
 
-const GBK_PREVIEW: &str = r#"exec("import os,sys,stat,subprocess\np=sys.stdin.buffer.read().decode('utf8')\nparts=p.split('/')\nif any(x in ('','.','..','.svn') for x in parts): sys.exit('Invalid path')\nfor x in parts[:-1]:\n fd=os.open(x,os.O_DIRECTORY|os.O_NOFOLLOW)\n os.fchdir(fd)\n os.close(fd)\nif not stat.S_ISREG(os.lstat(parts[-1]).st_mode): sys.exit('Not a regular file')\ndef text(b):\n if len(b)>1048576 or b'\\0' in b: sys.exit('Binary or oversized file')\n try: return b.decode('utf8')\n except UnicodeDecodeError: return b.decode('gbk')\nwith subprocess.Popen(['svn','--non-interactive','cat','-r','BASE','--','./'+parts[-1]+'@'],stdout=subprocess.PIPE) as proc:\n base=text(proc.stdout.read(1048577))\n if proc.wait(): sys.exit('svn cat failed')\nsys.stdout.buffer.write(base.encode('utf8'))")"#;
+const GBK_PREVIEW: &str = r#"exec("import os,sys,stat,subprocess,re\nrev,p=sys.stdin.buffer.read().decode('utf8').split('\\n',1)\nif rev=='BASE':\n parts=p.split('/')\n if any(x in ('','.','..','.svn') for x in parts): sys.exit('Invalid path')\n for x in parts[:-1]:\n  fd=os.open(x,os.O_DIRECTORY|os.O_NOFOLLOW)\n  os.fchdir(fd)\n  os.close(fd)\n if not stat.S_ISREG(os.lstat(parts[-1]).st_mode): sys.exit('Not a regular file')\n p='./'+parts[-1]+'@'\nelif not (re.fullmatch('[0-9]+',rev) and p.startswith('^/') and p.endswith('@'+rev) and not any(x in p for x in '\\r\\n\\0')):\n sys.exit('Invalid repository revision')\ndef text(b):\n if len(b)>1048576 or b'\\0' in b: sys.exit('Binary or oversized file')\n try: return b.decode('utf8')\n except UnicodeDecodeError: return b.decode('gbk')\nwith subprocess.Popen(['svn','--non-interactive','cat','-r',rev,'--',p],stdout=subprocess.PIPE) as proc:\n content=text(proc.stdout.read(1048577))\n if proc.wait(): sys.exit('svn cat failed')\nsys.stdout.buffer.write(content.encode('utf8'))")"#;
 
 impl Remote {
     pub fn decoded_base(&self, path: &str) -> Result<String> {
         let path = self.relative(path)?;
-        self.run(vec!["python3", "-I", "-S", "-c", GBK_PREVIEW], &path, false)
+        self.decoded_cat("BASE", &path)
+    }
+
+    fn decoded_cat(&self, revision: &str, target: &str) -> Result<String> {
+        self.run(
+            vec!["python3", "-I", "-S", "-c", GBK_PREVIEW],
+            &format!("{revision}\n{target}"),
+            false,
+        )
     }
 }
 
@@ -170,7 +178,18 @@ impl Remote {
         );
         let mut argv = vec!["svn", "--non-interactive"];
         argv.extend_from_slice(args);
-        Ok(self.run(argv, input.unwrap_or(""), write)?.into_bytes())
+        let result = self.run(argv, input.unwrap_or(""), write);
+        // Keep the exact operative and peg revisions chosen by file_versions,
+        // including copy sources and paths no longer in the working copy.
+        if let Err(err) = &result
+            && err.is::<LossyCat>()
+            && let ["cat", "-r", rev, "--", target] = args
+            && target.starts_with("^/")
+            && rev.parse::<u64>().is_ok()
+        {
+            return Ok(self.decoded_cat(rev, target)?.into_bytes());
+        }
+        Ok(result?.into_bytes())
     }
 
     pub fn validate_targets<'a>(

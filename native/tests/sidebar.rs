@@ -1114,8 +1114,24 @@ impl Host {
                     json!(args[1..].to_vec()),
                     manifest["permissions"][3]["args"]
                 );
-                assert_eq!(p["stdin"], FILE);
-                "中文\n".to_string()
+                let (rev, target) = p["stdin"].as_str().unwrap().split_once('\n').unwrap();
+                if rev == "BASE" {
+                    assert_eq!(target, FILE);
+                    "中文\n".to_string()
+                } else {
+                    assert!(target.starts_with("^/trunk/") && target.ends_with(&format!("@{rev}")));
+                    let result = Command::new("svn")
+                        .current_dir(&repo.wc)
+                        .args(["cat", "-r", rev, "--", target])
+                        .output()
+                        .unwrap();
+                    assert!(result.status.success());
+                    match result.stdout.as_slice() {
+                        b"\xd6\xd0\xce\xc4\n" => "中文\n".into(),
+                        b"\xd6\xd0\xce\xc4\xb8\xc4\n" => "中文改\n".into(),
+                        other => panic!("unexpected GBK bytes: {other:?}"),
+                    }
+                }
             } else if args[0] == "stat" {
                 assert_eq!(args[1..3], ["--format=%f:%s:%n", "--"]);
                 args[3..]
@@ -1273,6 +1289,38 @@ fn ssh_gbk_decodes_only_base_and_keeps_remote_editor() {
         diff["params"]["right"],
         json!({"remote":{"host":"test","path":format!("/work dir/{FILE}")}})
     );
+}
+
+#[test]
+fn ssh_log_and_file_history_decode_gbk_at_pinned_revisions() {
+    let repo = Repo::new();
+    for bytes in [
+        b"\xd6\xd0\xce\xc4\n".as_slice(),
+        b"\xd6\xd0\xce\xc4\xb8\xc4\n".as_slice(),
+    ] {
+        std::fs::write(repo.wc.join(FILE), bytes).unwrap();
+        repo.svn(&["commit", "-m", "GBK"]);
+    }
+    repo.write(FILE, "not committed\n");
+    for tab in [1, 2] {
+        let mut h = Host::start(&repo);
+        h.switch_to_ssh(&repo);
+        h.send(
+            "activeEditorChanged",
+            json!({"remote":{"host":"test","path":format!("/work dir/{FILE}")}}),
+        );
+        h.send("change", json!({"page":"svn","id":"tabs","value":tab}));
+        let page = h.ssh_page(&repo);
+        let item = &node(&page, "paths").unwrap()["items"][0]["id"];
+        h.click_path(item);
+        let diff = h.ssh(&repo, "winc/showDiff");
+        for (side, rev, text) in [("left", "r3", "中文\n"), ("right", "r4", "中文改\n")] {
+            let value = &diff["params"][side];
+            assert_eq!(value["text"], text);
+            assert!(value["title"].as_str().unwrap().starts_with(rev));
+            assert!(value.get("remote").is_none());
+        }
+    }
 }
 
 #[test]
