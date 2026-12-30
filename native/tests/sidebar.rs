@@ -1106,7 +1106,17 @@ impl Host {
                 .iter()
                 .map(|a| a.as_str().unwrap())
                 .collect();
-            let out = if args[0] == "stat" {
+            let out = if args[0] == "python3" {
+                let manifest: Value =
+                    serde_json::from_str(include_str!("../../plugins/winc-svn-plugin/plugin.json"))
+                        .unwrap();
+                assert_eq!(
+                    json!(args[1..].to_vec()),
+                    manifest["permissions"][3]["args"]
+                );
+                assert_eq!(p["stdin"], FILE);
+                json!(["中文\n", "中文改\n"]).to_string()
+            } else if args[0] == "stat" {
                 assert_eq!(args[1..3], ["--format=%f:%s:%n", "--"]);
                 args[3..]
                     .iter()
@@ -1234,6 +1244,33 @@ fn ssh_reuses_tabs_diff_history_and_selected_commit() {
         repo.svn(&["log", "-l", "1", "-r", "HEAD"])
             .contains("ssh commit")
     );
+}
+
+#[test]
+fn ssh_gbk_base_retries_with_readonly_snapshots() {
+    let repo = Repo::new();
+    std::fs::write(repo.wc.join(FILE), b"\xd6\xd0\xce\xc4\n").unwrap();
+    repo.svn(&["commit", "-m", "GBK"]);
+    std::fs::write(repo.wc.join(FILE), b"\xd6\xd0\xce\xc4\xb8\xc4\n").unwrap();
+    let mut h = Host::start(&repo);
+    let files = h.switch_to_ssh(&repo);
+    let check = node(&files, "files").unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|n| n["children"].as_array().unwrap())
+        .find(|n| n["tooltip"] == FILE)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    h.send(
+        "click",
+        json!({"page":"svn","id":check.replace("check-","file-")}),
+    );
+    let diff = h.ssh(&repo, "winc/showDiff");
+    assert_eq!(diff["params"]["left"]["text"], "中文\n");
+    assert_eq!(diff["params"]["right"]["text"], "中文改\n");
+    assert!(diff["params"]["right"].get("remote").is_none());
 }
 
 #[test]

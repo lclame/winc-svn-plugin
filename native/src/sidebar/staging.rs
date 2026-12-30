@@ -439,11 +439,26 @@ impl Sidebar {
             }
             "history" => self.show(2, Some(path))?,
             "compare" => {
-                let (base, absent) = svn.compare_sides(&path, Some(&row.1), "BASE")?;
-                let right = if absent {
-                    json!({"text":"","title":path})
-                } else {
-                    file
+                let (base, right) = match svn.compare_sides(&path, Some(&row.1), "BASE") {
+                    Ok((base, absent)) => (
+                        base,
+                        if absent {
+                            json!({"text":"","title":path})
+                        } else {
+                            file
+                        },
+                    ),
+                    Err(err)
+                        if err.is::<remote::LossyCat>() && !matches!(row.1.as_str(), "D" | "!") =>
+                    {
+                        let remote = self.remote.as_ref().context(t("remote.failed"))?;
+                        let [before, after] = remote.gbk_preview(&path)?;
+                        (
+                            before.into_bytes(),
+                            json!({"text":after,"title":format!("GBK · {path}")}),
+                        )
+                    }
+                    Err(err) => return Err(err),
                 };
                 if base.len() < DIFF_LIMIT
                     && let Ok(text) = std::str::from_utf8(&base)
