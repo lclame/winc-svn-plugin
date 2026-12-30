@@ -452,11 +452,8 @@ impl Sidebar {
                         if err.is::<remote::LossyCat>() && !matches!(row.1.as_str(), "D" | "!") =>
                     {
                         let remote = self.remote.as_ref().context(t("remote.failed"))?;
-                        let [before, after] = remote.gbk_preview(&path)?;
-                        (
-                            before.into_bytes(),
-                            json!({"text":after,"title":format!("GBK · {path}")}),
-                        )
+                        // Keep the working side attached to Winc’s SSH buffer and save path.
+                        (remote.decoded_base(&path)?.into_bytes(), file)
                     }
                     Err(err) => return Err(err),
                 };

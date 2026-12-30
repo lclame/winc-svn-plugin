@@ -1115,7 +1115,7 @@ impl Host {
                     manifest["permissions"][3]["args"]
                 );
                 assert_eq!(p["stdin"], FILE);
-                json!(["中文\n", "中文改\n"]).to_string()
+                "中文\n".to_string()
             } else if args[0] == "stat" {
                 assert_eq!(args[1..3], ["--format=%f:%s:%n", "--"]);
                 args[3..]
@@ -1247,7 +1247,7 @@ fn ssh_reuses_tabs_diff_history_and_selected_commit() {
 }
 
 #[test]
-fn ssh_gbk_base_retries_with_readonly_snapshots() {
+fn ssh_gbk_decodes_only_base_and_keeps_remote_editor() {
     let repo = Repo::new();
     std::fs::write(repo.wc.join(FILE), b"\xd6\xd0\xce\xc4\n").unwrap();
     repo.svn(&["commit", "-m", "GBK"]);
@@ -1269,8 +1269,10 @@ fn ssh_gbk_base_retries_with_readonly_snapshots() {
     );
     let diff = h.ssh(&repo, "winc/showDiff");
     assert_eq!(diff["params"]["left"]["text"], "中文\n");
-    assert_eq!(diff["params"]["right"]["text"], "中文改\n");
-    assert!(diff["params"]["right"].get("remote").is_none());
+    assert_eq!(
+        diff["params"]["right"],
+        json!({"remote":{"host":"test","path":format!("/work dir/{FILE}")}})
+    );
 }
 
 #[test]

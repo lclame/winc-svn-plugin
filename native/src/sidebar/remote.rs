@@ -46,13 +46,12 @@ impl std::fmt::Display for LossyCat {
 }
 impl std::error::Error for LossyCat {}
 
-const GBK_PREVIEW: &str = r#"exec("import json,os,sys,stat,subprocess\np=sys.stdin.buffer.read().decode('utf8')\nparts=p.split('/')\nif any(x in ('','.','..','.svn') for x in parts): sys.exit('Invalid path')\nfor x in parts[:-1]:\n fd=os.open(x,os.O_DIRECTORY|os.O_NOFOLLOW)\n os.fchdir(fd)\n os.close(fd)\nf=os.fdopen(os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb')\nif not stat.S_ISREG(os.fstat(f.fileno()).st_mode): sys.exit('Not a regular file')\ndef text(b):\n if len(b)>1048576 or b'\\0' in b: sys.exit('Binary or oversized file')\n try: return b.decode('utf8')\n except UnicodeDecodeError: return b.decode('gbk')\nwith subprocess.Popen(['svn','--non-interactive','cat','-r','BASE','--','./'+parts[-1]+'@'],stdout=subprocess.PIPE) as proc:\n base=text(proc.stdout.read(1048577))\n if proc.wait(): sys.exit('svn cat failed')\nsys.stdout.buffer.write(json.dumps([base,text(f.read(1048577))],ensure_ascii=False).encode('utf8'))")"#;
+const GBK_PREVIEW: &str = r#"exec("import os,sys,stat,subprocess\np=sys.stdin.buffer.read().decode('utf8')\nparts=p.split('/')\nif any(x in ('','.','..','.svn') for x in parts): sys.exit('Invalid path')\nfor x in parts[:-1]:\n fd=os.open(x,os.O_DIRECTORY|os.O_NOFOLLOW)\n os.fchdir(fd)\n os.close(fd)\nif not stat.S_ISREG(os.lstat(parts[-1]).st_mode): sys.exit('Not a regular file')\ndef text(b):\n if len(b)>1048576 or b'\\0' in b: sys.exit('Binary or oversized file')\n try: return b.decode('utf8')\n except UnicodeDecodeError: return b.decode('gbk')\nwith subprocess.Popen(['svn','--non-interactive','cat','-r','BASE','--','./'+parts[-1]+'@'],stdout=subprocess.PIPE) as proc:\n base=text(proc.stdout.read(1048577))\n if proc.wait(): sys.exit('svn cat failed')\nsys.stdout.buffer.write(base.encode('utf8'))")"#;
 
 impl Remote {
-    pub fn gbk_preview(&self, path: &str) -> Result<[String; 2]> {
+    pub fn decoded_base(&self, path: &str) -> Result<String> {
         let path = self.relative(path)?;
-        let result = self.run(vec!["python3", "-I", "-S", "-c", GBK_PREVIEW], &path, false)?;
-        Ok(serde_json::from_str(&result).context(t("remote.large"))?)
+        self.run(vec!["python3", "-I", "-S", "-c", GBK_PREVIEW], &path, false)
     }
 }
 
