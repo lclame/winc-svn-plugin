@@ -1,5 +1,6 @@
 //! One Winc main process per editor window. Only this loop mutates the working copy.
 mod history;
+mod remote;
 mod splitter;
 mod staging;
 mod workspace;
@@ -41,8 +42,8 @@ fn send(method: &str, params: Value) -> Result<()> {
 }
 // Winc limits the entire encoded showDiff request to 1 MiB.
 const DIFF_LIMIT: usize = 1 << 20;
+static NEXT: AtomicU64 = AtomicU64::new(1);
 fn rpc_body(method: &str, params: Value) -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
     json!({"jsonrpc":"2.0","method":method,"params":params,"id":NEXT.fetch_add(1,Ordering::Relaxed)}).to_string()
 }
 fn rpc(method: &str, params: Value) -> Result<()> {
@@ -116,6 +117,18 @@ pub fn run() -> Result<()> {
         let (message, cancel) = message;
         page.cancel = cancel;
         let Some(msg) = message? else { break };
+        if msg["method"].is_null()
+            && let Some(remote) = &mut page.remote
+            && remote.accepts(&msg)
+        {
+            if let Err(e) = remote.finish(&msg) {
+                page.error = e.to_string();
+            }
+            if page.open {
+                render(page.nodes())?;
+            }
+            continue;
+        }
         if let Some(err) = msg["error"]["message"].as_str() {
             send("winc/notify", json!({"message":err,"level":"error"}))?;
             continue;
@@ -152,6 +165,7 @@ struct Sidebar {
     capped_width: bool,
     splitter: splitter::Splitter,
     cancel: Arc<AtomicBool>,
+    remote: Option<remote::Remote>,
     workspace: workspace::Workspace,
     root: PathBuf,
     limit: usize,
@@ -177,6 +191,7 @@ impl Sidebar {
             limit: self.limit,
             ..Self::default()
         };
+        self.remote = remote::Remote::new(&place["remote"]);
         if place["remote"].is_null()
             && let Some(path) = place["path"].as_str()
         {
@@ -244,6 +259,14 @@ impl Sidebar {
     }
 
     fn event(&mut self, method: &str, p: &Value) -> Result<bool> {
+        if self.remote.is_some()
+            && !matches!(
+                method,
+                "winc/initialize" | "winc/workspaceChanged" | "winc/settingsChanged"
+            )
+        {
+            return self.remote_event(method, p);
+        }
         match method {
             "winc/initialize" | "winc/settingsChanged" => {
                 let s = &p["settings"];
@@ -351,6 +374,9 @@ impl Sidebar {
             }
             _ => return Ok(false),
         }
+        if self.remote.is_some() {
+            return self.remote_event(method, p);
+        }
         if self.open
             && matches!(
                 method,
@@ -405,6 +431,9 @@ impl Sidebar {
     }
 
     fn nodes(&self) -> Vec<Value> {
+        if let Some(remote) = &self.remote {
+            return remote.nodes(&self.error);
+        }
         let mut nodes = Vec::new();
         if self.backend.is_some() {
             nodes.push(self.tabs(false));
