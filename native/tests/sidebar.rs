@@ -47,7 +47,7 @@ impl Host {
         host.send("initialize",json!({"workspace":{"path":repo.wc,"remote":null},"settings":{"messageLanguage":"en-US","logLimit":1}}));
         host.send(
             "pageOpened",
-            json!({"page":"svn","tab":7,"width":276,"height":710}),
+            json!({"page":"svn","tab":7,"width":576,"height":710}),
         );
         host
     }
@@ -1470,7 +1470,7 @@ fn compact_changes_show_paths_and_trailing_status() {
     assert_eq!(node(&nodes, "message").unwrap()["minLines"], 1);
     let rows = node(&nodes, "files").unwrap().to_string();
     for parent in ["lib", "src"] {
-        assert!(rows.contains(&format!("  {parent}")));
+        assert!(rows.contains(&format!("\"detail\":\"{parent}\"")));
     }
     let file = file_id(&nodes, "other.txt");
     let status = file.replace("file-", "status-");
@@ -1478,4 +1478,29 @@ fn compact_changes_show_paths_and_trailing_status() {
     assert_eq!(chip["text"], "M");
     assert!(chip["tooltip"].as_str().unwrap().starts_with("other.txt"));
     assert!(node(&nodes, "commit").unwrap()["compact"] == true);
+}
+
+#[test]
+fn narrow_changes_use_single_line_native_marks() {
+    let repo = Repo::new();
+    repo.write("other.txt", "change");
+    let mut h = Host::start(&repo);
+    h.render();
+    for width in [320, 240] {
+        h.send("pageResized", json!({"page":"svn","width":width}));
+        let view = h.render();
+        let tree = &node(&view, "files").unwrap()["children"][1];
+        assert_eq!(tree["type"], "tree");
+        assert!(tree.get("scrollX").is_none());
+        let item = &tree["items"][0];
+        assert_eq!(item["mark"], "modified");
+        assert_eq!(item["text"], "other.txt");
+        h.send(
+            "click",
+            json!({"page":"svn","id":tree["id"],"item":item["id"]}),
+        );
+        let selected = h.render();
+        let menu = item["id"].as_str().unwrap().replace("file-", "menu-");
+        assert!(node(&selected, &menu).is_some());
+    }
 }

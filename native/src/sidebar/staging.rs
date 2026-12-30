@@ -68,52 +68,45 @@ impl File {
         }
         actions
     }
-    fn node(&self, selected: bool, width: usize) -> Value {
+    fn item(&self, native_status: bool) -> Value {
         let (path, code, _) = &self.row;
-        let id = key(path);
         let (parent, name) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
-        let ext = name
-            .rsplit_once('.')
-            .map(|(_, ext)| ext.to_ascii_lowercase())
-            .unwrap_or_default();
-        let (glyph, ink) = match ext.as_str() {
-            _ if self.folder => ("▸", "yellow"),
-            "c" => ("C", "cyan"),
-            "cpp" | "cc" | "cxx" => ("C++", "cyan"),
-            "h" | "hpp" | "hxx" => ("h", "cyan"),
-            "a" | "lib" | "so" => ("▤", "green"),
-            "py" => ("Py", "yellow"),
-            "rs" => ("Rs", "red"),
-            "sh" | "bat" | "cmd" => (">_", "green"),
-            _ => ("◇", "blue"),
+        let mark = match code.as_str() {
+            "A" => "added",
+            "M" | "R" => "modified",
+            "D" | "!" => "deleted",
+            "?" => "untracked",
+            "C" | "~" => "conflict",
+            _ => "",
         };
-        let mark = if self.checked() { "✓ " } else { "" };
-        let mut spans = vec![
-            json!({"text":format!("{mark}{glyph}  "),"fg":format!("ansi:{ink}"),"bold":true}),
-            json!({"text":name}),
-        ];
-        // The host divides space equally between the label and hover boxes.
-        // Keep the directory suffix visible and the full path on the status chip.
-        let available = width.saturating_sub(80) / 14;
-        let room = available.saturating_sub(name.chars().count() + glyph.len() + 4);
-        if !parent.is_empty() && room >= 4 {
-            let n = parent.chars().count();
-            let dir = if n > room {
-                format!("…{}", parent.chars().skip(n - room + 1).collect::<String>())
-            } else {
-                parent.to_owned()
-            };
-            spans.push(json!({"text":format!("  {dir}"),"dim":true}));
-        }
-        let mut row = vec![
-            json!({"type":"box","style":"flush","id":format!("file-{id}"),"tooltip":path,"click":true,"activate":true,"selected":selected,
-            "children":[{"type":"text","spans":spans}]}),
-        ];
-        let mut actions = self.actions();
+        let prefix = if self.checked() { "✓ " } else { "" };
+        let status = if native_status && matches!(code.as_str(), "!" | "~" | "R") {
+            format!("{code} ")
+        } else {
+            String::new()
+        };
         let mut tip = path.clone();
         if let Some((add, del)) = self.counts {
             tip.push_str(&format!("  +{add} −{del}"));
         }
+        json!({"id":format!("file-{}",key(path)),"text":format!("{prefix}{status}{name}"),"detail":parent,
+              "file":name,"tooltip":tip,"mark":if native_status{mark}else{""}})
+    }
+
+    fn node(&self, selected: bool, width: usize) -> Value {
+        let (path, code, _) = &self.row;
+        let id = key(path);
+        let item = self.item(false);
+        let tip = item["tooltip"].clone();
+        let selection = if selected {
+            item["id"].clone()
+        } else {
+            Value::Null
+        };
+        let mut row = vec![
+            json!({"type":"tree","id":item["id"],"tooltip":path,"selected":selection,"items":[item]}),
+        ];
+        let mut actions = self.actions();
         if !actions.is_empty() {
             if width >= 544 {
                 let (a, d) = self.counts.unwrap_or_default();
@@ -254,6 +247,33 @@ impl Stage {
         if remote {
             header.push(icon("update", "button.update", "download"));
         }
+        // Winc limits a page to 4096 nodes. A native tree has its own item budget.
+        let row_nodes = self
+            .data
+            .groups
+            .iter()
+            .filter(|g| !self.collapsed.contains(&g.title))
+            .flat_map(|g| &g.files)
+            .map(|f| 6 + usize::from(width >= 544) + usize::from(f.file && f.row.1 != "?"))
+            .sum::<usize>();
+        // A flex row needs 160 px for each box plus the status chip.
+        // A native tree clips the label and pins the mark even at minimum width.
+        let compact = width < 416 || row_nodes + self.data.groups.len() * 5 > 4000;
+        if width < 480 || compact {
+            header.remove(0);
+            header[0]["tooltip"] = json!(format!("{} · {label} · {selection}", t("action.commit")));
+        }
+        // Keep the file under the pointer stable between the two clicks.
+        if compact && let Some(f) = self.files().find(|f| f.row.0 == self.selected) {
+            for mut action in f.actions() {
+                action["tooltip"] = json!(format!(
+                    "{} · {}",
+                    action["tooltip"].as_str().unwrap_or(""),
+                    f.row.0
+                ));
+                header.push(action);
+            }
+        }
         nodes.push(line(header));
         if self.advanced {
             let scopes = self.scopes();
@@ -264,21 +284,6 @@ impl Stage {
         nodes.push(json!({"type":"input","id":"message","multiline":true,"minLines":1,"value":self.message,"placeholder":hint,"tooltip":t("input.message")}));
 
         let mut rows = Vec::new();
-        // Winc limits a page to 4096 nodes. A native tree has its own item budget.
-        let row_nodes = self
-            .data
-            .groups
-            .iter()
-            .filter(|g| !self.collapsed.contains(&g.title))
-            .flat_map(|g| &g.files)
-            .map(|f| 6 + usize::from(width >= 544) + usize::from(f.file && f.row.1 != "?"))
-            .sum::<usize>();
-        let compact = row_nodes + self.data.groups.len() * 5 > 4000;
-        if compact && let Some(f) = self.files().find(|f| f.row.0 == self.selected) {
-            let mut actions = vec![text(&f.row.0)];
-            actions.extend(f.actions());
-            rows.push(line(actions));
-        }
         for group in &self.data.groups {
             let id = key(&group.title);
             let collapsed = self.collapsed.contains(&group.title);
@@ -299,13 +304,12 @@ impl Stage {
             }
             if compact {
                 for (i, chunk) in group.files.chunks(5000).enumerate() {
-                    let items: Vec<_> = chunk.iter().map(|f| {
-                        let (path, code, _) = &f.row;
-                        let mark = if f.checked() { "✓ " } else { "" };
-                        let counts = f.counts.map(|(a, d)| format!("  +{a} −{d}")).unwrap_or_default();
-                        json!({"id":format!("file-{}",key(path)),"text":format!("{mark}{code}  {path}{counts}"),"file":path})
-                    }).collect();
-                    rows.push(json!({"type":"tree","id":format!("changes-{id}-{i}"),"scrollX":true,"items":items,"selected":format!("file-{}",key(&self.selected))}));
+                    let items: Vec<_> = chunk.iter().map(|f| f.item(true)).collect();
+                    let selected = chunk
+                        .iter()
+                        .find(|f| f.row.0 == self.selected)
+                        .map(|f| format!("file-{}", key(&f.row.0)));
+                    rows.push(json!({"type":"tree","id":format!("changes-{id}-{i}"),"items":items,"selected":selected}));
                 }
             } else {
                 rows.extend(
@@ -416,6 +420,9 @@ impl Sidebar {
 
     pub(super) fn stage_event(&mut self, method: &str, p: &Value) -> Result<bool> {
         let id = p["id"].as_str().unwrap_or_default();
+        if method == "winc/change" && (id.starts_with("file-") || id.starts_with("changes-")) {
+            return Ok(false);
+        }
         let id = if id.starts_with("changes-") && matches!(method, "winc/click" | "winc/activate") {
             let Some(item) = p["item"].as_str().filter(|v| v.starts_with("file-")) else {
                 return Ok(false);
