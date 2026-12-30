@@ -194,7 +194,9 @@ pub fn run() -> Result<()> {
         if method == "winc/exit" {
             break;
         }
-        let outcome = if method == "winc/canvasFrame" && msg["params"]["id"] == "history-split" {
+        let outcome = if method.is_empty() {
+            page.finish_file_pick(&msg)
+        } else if method == "winc/canvasFrame" && msg["params"]["id"] == "history-split" {
             page.splitter.respond(&msg, page.tab)
         } else {
             page.event(method, &msg["params"])
@@ -394,16 +396,18 @@ impl Sidebar {
                 let capped = p["width"].as_f64().is_some_and(|w| w >= 1200.0);
                 let changed = self.splitter.resize(&p["height"]) || self.capped_width != capped;
                 self.capped_width = capped;
-                // Native trees resize themselves. Only redraw when the toolbar or row controls change.
-                let width = p["width"].as_f64().map_or(self.changes_width, |w| {
-                    if w < 288. {
-                        0
-                    } else if w < 480. {
-                        288
-                    } else {
-                        480
-                    }
-                });
+                // Only very narrow columns need an exact filename width.
+                let width = p["width"]
+                    .as_f64()
+                    .map_or(self.changes_width.max(146), |w| {
+                        if w < staging::MIN_TREE_ROW as f64 {
+                            w as usize
+                        } else if w < 480. {
+                            staging::MIN_TREE_ROW
+                        } else {
+                            480
+                        }
+                    });
                 let resized = width != self.changes_width;
                 self.changes_width = width;
                 if method == "winc/pageResized" {
@@ -414,6 +418,7 @@ impl Sidebar {
             }
             "winc/pageClosed" => {
                 self.open = false;
+                self.stage.cancel();
                 self.splitter.cancel();
             }
             "winc/action" => {

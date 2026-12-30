@@ -52,22 +52,6 @@ impl File {
         items
     }
 
-    fn actions(&self) -> Vec<Value> {
-        let id = key(&self.row.0);
-        let mut actions = Vec::new();
-        if self.file && self.row.1 != "?" {
-            actions.push(icon(
-                &format!("reset-{id}"),
-                "action.revert-selected",
-                "restart",
-            ));
-        }
-        let options: Vec<_> = self.menu().iter().map(|(_, k)| t(k)).collect();
-        if !options.is_empty() {
-            actions.push(menu(&format!("menu-{id}"), options));
-        }
-        actions
-    }
     fn status(&self) -> &str {
         if self.row.1.trim().is_empty() {
             "✓"
@@ -95,24 +79,75 @@ impl File {
 
     fn row(&self, selected: bool, width: usize) -> Value {
         let item = self.item(false);
-        let active = selected.then_some(&item["id"]);
-        let mut row = vec![json!({"type":"tree","id":item["id"],"selected":active,"items":[item]})];
+        let id = key(&self.row.0);
+        let mut tail = Vec::new();
         if selected {
-            for action in self.actions() {
-                // Winc reserves 160 logical pixels for a tree in a row.
-                if width < 288 && action["type"] == "button" {
-                    row.push(json!({"type":"link","id":action["id"],"text":"↶"}));
-                } else {
-                    row.push(action);
-                }
+            if self.file && self.row.1 != "?" {
+                tail.push(row_icon(
+                    format!("reset-{id}"),
+                    t("action.revert-selected"),
+                    "M6 5v6h6 M6 11l4-4a6 6 0 1 1-1 10",
+                ));
+            }
+            if !self.menu().is_empty() {
+                tail.push(row_icon(
+                    format!("menu-{id}"),
+                    t("ui.more"),
+                    "M5 8h1m3 0h10M5 12h1m3 0h10M5 16h1m3 0h10",
+                ));
             }
         }
-        // Match Winc's 24px native tree stride even when 28px controls are
-        // present. Keep the status non-interactive so it has no hover fill.
-        row.push(json!({"type":"button","subtle":true,"disabled":true,
-            "id":format!("status-{}",key(&self.row.0)),"text":self.status()}));
-        json!({"type":"box","direction":"row","gap":0,"maxHeight":24,"children":row})
+        let status = self.status();
+        let used = STATUS_WIDTH + tail.len() * ROW_HEIGHT;
+        let mut mark = label(STATUS_WIDTH, status, true);
+        mark["id"] = json!(format!("status-{id}"));
+        tail.push(mark);
+
+        // A tree needs at least 160px. Below that it would wrap the actions
+        // onto another line. Keep a clipped filename and a full-path tooltip.
+        let head = if width < MIN_TREE_ROW {
+            let room = width.saturating_sub(used).max(1);
+            let mut name = label(room, item["text"].as_str().unwrap(), false);
+            name["hotspots"] = json!([{"id":item["id"], "tooltip":item["tooltip"],
+                "x":0,"y":0,"w":room,"h":ROW_HEIGHT}]);
+            name
+        } else {
+            let active = selected.then_some(&item["id"]);
+            json!({"type":"tree","id":item["id"],"selected":active,"items":[item]})
+        };
+        tail.insert(0, head);
+        json!({"type":"box","direction":"row","gap":0,"children":tail})
     }
+}
+
+// The native tree and all its siblings share the same intrinsic height.
+// maxHeight creates a scrollable viewport in Winc, so never use it here.
+const ROW_HEIGHT: usize = 24;
+const STATUS_WIDTH: usize = 18;
+pub(super) const MIN_TREE_ROW: usize = 160 + 2 * ROW_HEIGHT + STATUS_WIDTH;
+
+fn row_icon(id: String, tooltip: &str, path: &str) -> Value {
+    let source = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="{path}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+    );
+    json!({"type":"svg","source":source,"width":ROW_HEIGHT,"height":ROW_HEIGHT,"alt":tooltip,
+        "hotspots":[{"id":id,"tooltip":tooltip,"x":0,"y":0,"w":ROW_HEIGHT,"h":ROW_HEIGHT}]})
+}
+
+fn label(width: usize, text: &str, center: bool) -> Value {
+    let (x, anchor) = if center {
+        (width / 2, "middle")
+    } else {
+        (2, "start")
+    };
+    let escaped = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let source = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="24"><text x="{x}" y="17" font-size="13" text-anchor="{anchor}" fill="currentColor">{escaped}</text></svg>"#
+    );
+    json!({"type":"svg","width":width,"height":ROW_HEIGHT,"source":source,"alt":text})
 }
 
 impl Group {
@@ -153,7 +188,14 @@ fn key(name: &str) -> String {
     format!("{:x}", h.finish())
 }
 
+struct FilePick {
+    id: u64,
+    row: Row,
+    actions: Vec<(&'static str, &'static str)>,
+}
+
 pub(super) struct Stage {
+    pick: Option<FilePick>,
     data: Changes,
     collapsed: HashSet<String>,
     selected: String,
@@ -166,6 +208,7 @@ pub(super) struct Stage {
 impl Default for Stage {
     fn default() -> Self {
         Self {
+            pick: None,
             data: Changes::default(),
             collapsed: HashSet::from([t("panel.untracked").into()]),
             selected: String::new(),
@@ -191,6 +234,7 @@ impl Stage {
     }
     pub(super) fn cancel(&mut self) {
         self.pending = None;
+        self.pick = None;
     }
     pub(super) fn confirming(&self) -> bool {
         self.pending.is_some()
@@ -411,10 +455,42 @@ impl Sidebar {
         })
     }
 
+    pub(super) fn finish_file_pick(&mut self, msg: &Value) -> Result<bool> {
+        let Some(pick) = self.stage.pick.as_ref() else {
+            return Ok(false);
+        };
+        if msg["id"] != pick.id {
+            return Ok(false);
+        }
+        let pick = self.stage.pick.take().unwrap();
+        let Some(index) = msg["result"]["index"].as_u64() else {
+            return Ok(false);
+        };
+        if !self.open
+            || self.tab != 0
+            || self.stage.confirming()
+            || self.stage.selected != pick.row.0
+            || !self
+                .stage
+                .files()
+                .any(|f| f.row == pick.row && f.menu() == pick.actions)
+        {
+            return Ok(false);
+        }
+        let Some(&(action, _)) = pick.actions.get(index as usize) else {
+            return Ok(false);
+        };
+        self.file_action(action, pick.row)?;
+        Ok(true)
+    }
+
     pub(super) fn stage_event(&mut self, method: &str, p: &Value) -> Result<bool> {
         let id = p["id"].as_str().unwrap_or_default();
         if method == "winc/change" && (id.starts_with("file-") || id.starts_with("changes-")) {
             return Ok(false);
+        }
+        if matches!(method, "winc/click" | "winc/activate" | "winc/submit") {
+            self.stage.pick = None;
         }
         let id = if id.starts_with("changes-") && matches!(method, "winc/click" | "winc/activate") {
             let Some(item) = p["item"].as_str().filter(|v| v.starts_with("file-")) else {
@@ -560,18 +636,32 @@ impl Sidebar {
                         ("winc/click", "file") if file.file => "select",
                         ("winc/activate", "file") if file.file => "open",
                         ("winc/click", "file") if file.folder && file.row.1 == "?" => "folder",
-                        ("winc/change", "menu") => {
-                            let index = value.as_u64().context("Invalid menu")? as usize;
-                            file.menu().get(index).context(t("panel.stale"))?.0
+                        ("winc/click", "menu") => {
+                            let actions = file.menu();
+                            if actions.is_empty() {
+                                return Ok(false);
+                            }
+                            let items: Vec<_> = actions
+                                .iter()
+                                .map(|(_, key)| json!({"label":t(key)}))
+                                .collect();
+                            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                            frame(
+                                json!({"jsonrpc":"2.0","id":id,"method":"winc/showPick",
+                                "params":{"title":file.row.0,"items":items}})
+                                .to_string(),
+                            )?;
+                            self.stage.pick = Some(FilePick {
+                                id,
+                                row: file.row.clone(),
+                                actions,
+                            });
+                            self.preview = None;
+                            return Ok(false);
                         }
                         _ => return Ok(false),
                     };
-                    let row = file.row.clone();
-                    if matches!(action, "stage" | "unstage") {
-                        self.apply_selection(vec![row], action == "stage")?;
-                    } else {
-                        self.file_action(action, row)?;
-                    }
+                    self.file_action(action, file.row.clone())?;
                 }
             }
         }
@@ -579,6 +669,9 @@ impl Sidebar {
     }
 
     fn file_action(&mut self, action: &str, row: Row) -> Result<()> {
+        if matches!(action, "stage" | "unstage") {
+            return self.apply_selection(vec![row], action == "stage");
+        }
         let svn = self.svn();
         let path = svn.local_path(&row.0)?;
         self.stage.selected = path.clone();

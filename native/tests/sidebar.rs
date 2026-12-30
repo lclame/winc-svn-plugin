@@ -154,7 +154,7 @@ fn node<'a>(nodes: &'a Value, id: &str) -> Option<&'a Value> {
         if n["id"] == id {
             Some(n)
         } else {
-            node(&n["children"], id)
+            node(&n["children"], id).or_else(|| node(&n["hotspots"], id))
         }
     })
 }
@@ -203,8 +203,11 @@ fn commit_needs_approval_of_the_current_selection() {
     let id = select_file(&mut host, &nodes, "other.txt");
     let nodes = host.render();
     let menu = id.replace("file-", "menu-");
-    let nodes = host.change(&menu, option(&nodes, &menu, "Stage"));
-    assert!(node(&nodes, &menu).unwrap().to_string().contains("Unstage"));
+    assert!(node(&nodes, &menu).is_some());
+    host.choose_file_action(&menu, "Stage");
+    let staged = host.render();
+    assert!(node(&staged, &menu).is_some());
+    host.cancel_file_menu(&menu, "Unstage");
     host.send(
         "input",
         json!({"page":"svn","tab":7,"id":"message","value":"first draft"}),
@@ -339,12 +342,8 @@ fn file_menu_and_clicks_use_the_selected_row() {
         }
     }
     let menu = format!("menu-{key}");
-    let options = node(&nodes, &menu).unwrap()["options"].as_array().unwrap();
-    let revert = options
-        .iter()
-        .position(|v| v.as_str().unwrap().contains("Revert"))
-        .unwrap();
-    host.send("change", json!({"page":"svn","id":menu,"value":revert}));
+    assert!(node(&nodes, &menu).is_some());
+    host.choose_file_action(&menu, "Revert");
     let mut prompt = host.render();
     if node(&prompt, "cancel").is_none() {
         prompt = host.render()
@@ -1211,16 +1210,10 @@ fn ssh_reuses_tabs_diff_history_and_selected_commit() {
             .contains("一")
     );
     let menu = check.replace("file-", "menu-");
-    h.send(
-        "change",
-        json!({"page":"svn","id":menu,"value":option(&files,&menu,"Stage")}),
-    );
-    assert!(
-        node(&h.ssh_page(&repo), &menu)
-            .unwrap()
-            .to_string()
-            .contains("Unstage")
-    );
+    assert!(node(&files, &menu).is_some());
+    h.choose_file_action(&menu, "Stage");
+    assert!(node(&h.ssh_page(&repo), &menu).is_some());
+    h.cancel_file_menu(&menu, "Unstage");
     h.send(
         "input",
         json!({"page":"svn","id":"message","value":"ssh commit"}),
@@ -1383,15 +1376,34 @@ fn select_file(host: &mut Host, nodes: &Value, path: &str) -> String {
     panic!("missing tree item: {path}");
 }
 
-fn option(nodes: &Value, id: &str, label: &str) -> Value {
-    json!(
-        node(nodes, id).unwrap()["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|v| v == label)
-            .unwrap()
-    )
+impl Host {
+    fn file_pick(&mut self, id: &str, label: &str) -> (Value, usize) {
+        self.send("click", json!({"page":"svn","id":id}));
+        loop {
+            let req = self
+                .out
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            if req["method"] == "winc/showPick" {
+                let index = req["params"]["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .position(|v| v["label"].as_str().unwrap().contains(label))
+                    .unwrap();
+                return (req["id"].clone(), index);
+            }
+            assert_ne!(req["method"], "winc/notify", "{req}");
+        }
+    }
+    fn choose_file_action(&mut self, id: &str, label: &str) {
+        let (id, index) = self.file_pick(id, label);
+        self.write_message(json!({"jsonrpc":"2.0","id":id,"result":{"index":index}}));
+    }
+    fn cancel_file_menu(&mut self, id: &str, label: &str) {
+        let (id, _) = self.file_pick(id, label);
+        self.write_message(json!({"jsonrpc":"2.0","id":id,"result":{"index":null}}));
+    }
 }
 
 #[test]
@@ -1467,7 +1479,7 @@ fn change_list_scrolls_without_checkboxes_or_pages() {
     let file = select_file(&mut h, &large, "file1399.txt");
     let selected = h.render();
     assert_eq!(
-        node(&selected, &file.replace("file-", "status-")).unwrap()["text"],
+        node(&selected, &file.replace("file-", "status-")).unwrap()["alt"],
         "?"
     );
     assert!(node(&selected, &file.replace("file-", "reset-")).is_none());
@@ -1477,7 +1489,8 @@ fn change_list_scrolls_without_checkboxes_or_pages() {
         .iter()
         .find(|row| row["children"][0]["id"] == file)
         .unwrap();
-    assert_eq!(active["maxHeight"], 24);
+    assert!(active.get("maxHeight").is_none());
+    assert_eq!(active["children"][1]["height"], 24);
 }
 
 #[test]
@@ -1507,7 +1520,7 @@ fn compact_changes_show_paths_and_trailing_status() {
     let file = select_file(&mut h, &nodes, "other.txt");
     let selected = h.render();
     assert_eq!(
-        node(&selected, &file.replace("file-", "status-")).unwrap()["text"],
+        node(&selected, &file.replace("file-", "status-")).unwrap()["alt"],
         "M"
     );
     assert!(node(&nodes, "commit").unwrap()["compact"] == true);
@@ -1519,7 +1532,12 @@ fn selected_actions_keep_native_status_at_every_width() {
         let rows = node(view, "files").unwrap()["children"].as_array().unwrap();
         let mut files = 0;
         for row in rows.iter().filter(|r| r["children"][0]["type"] == "tree") {
-            assert_eq!(row["maxHeight"], 24);
+            assert!(row.get("maxHeight").is_none());
+            for part in row["children"].as_array().unwrap().iter().skip(1) {
+                assert_eq!(part["type"], "svg");
+                assert_eq!(part["height"], 24);
+                assert!(part["source"].as_str().unwrap().contains("currentColor"));
+            }
             files += 1;
         }
         assert_eq!(files, 2);
@@ -1536,7 +1554,7 @@ fn selected_actions_keep_native_status_at_every_width() {
     let id = select_file(&mut h, &nodes, "other.txt");
     let mut view = h.render();
     let menu = id.replace("file-", "menu-");
-    for width in [320, 240, 680] {
+    for width in [320, 680, 240] {
         h.send("pageResized", json!({"page":"svn","width":width}));
         view = h.render();
         check_row_heights(&view);
@@ -1549,15 +1567,12 @@ fn selected_actions_keep_native_status_at_every_width() {
             .unwrap();
         let parts = row["children"].as_array().unwrap();
         assert_eq!(parts[0]["type"], "tree");
-        assert_eq!(parts[1]["id"], id.replace("file-", "reset-"));
-        assert_eq!(parts[2]["id"], menu);
+        assert_eq!(parts[1]["hotspots"][0]["id"], id.replace("file-", "reset-"));
+        assert_eq!(parts[2]["hotspots"][0]["id"], menu);
         assert!(parts[0]["items"][0].get("mark").is_none());
         assert_eq!(parts.len(), 4);
-        assert_eq!(parts[3]["type"], "button");
-        assert_eq!(parts[3]["subtle"], true);
-        assert_eq!(parts[3]["disabled"], true);
-        assert!(parts[3].get("style").is_none());
-        assert_eq!(parts[3]["text"], "M");
+        assert!(parts[3].get("hotspots").is_none());
+        assert_eq!(parts[3]["alt"], "M");
         assert_eq!(
             &parts[3],
             node(&nodes, &id.replace("file-", "status-")).unwrap()
@@ -1566,9 +1581,29 @@ fn selected_actions_keep_native_status_at_every_width() {
         assert!(!view.to_string().contains("reveal"));
         assert!(list.to_string().contains(FILE));
     }
+    let (pending, index) = h.file_pick(&menu, "Revert");
     let other = select_file(&mut h, &view, FILE);
     let switched = h.render();
     check_row_heights(&switched);
     assert!(node(&switched, &menu).is_none());
     assert!(node(&switched, &other.replace("file-", "menu-")).is_some());
+    h.write_message(json!({"jsonrpc":"2.0","id":pending,"result":{"index":index}}));
+    h.send("pageResized", json!({"page":"svn","width":146}));
+    let narrow = h.render();
+    assert!(node(&narrow, "confirm").is_none());
+    let rows = node(&narrow, "files").unwrap()["children"]
+        .as_array()
+        .unwrap();
+    for row in rows.iter().filter(|r| r["children"][0]["type"] == "svg") {
+        let parts = row["children"].as_array().unwrap();
+        assert_eq!(
+            parts
+                .iter()
+                .map(|n| n["width"].as_u64().unwrap())
+                .sum::<u64>(),
+            146
+        );
+        assert!(parts.iter().all(|n| n["height"] == 24));
+    }
+    assert!(node(&narrow, &other).is_some());
 }
