@@ -68,39 +68,78 @@ impl File {
         }
         actions
     }
-    fn node(&self, selected: bool) -> Value {
+    fn node(&self, selected: bool, width: usize) -> Value {
         let (path, code, _) = &self.row;
         let id = key(path);
-        let color = match code.as_str() {
-            "A" => "green",
-            "M" => "blue",
-            "D" | "!" | "C" => "red",
-            _ => "yellow",
+        let (parent, name) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase())
+            .unwrap_or_default();
+        let (glyph, ink) = match ext.as_str() {
+            _ if self.folder => ("▸", "yellow"),
+            "c" => ("C", "cyan"),
+            "cpp" | "cc" | "cxx" => ("C++", "cyan"),
+            "h" | "hpp" | "hxx" => ("h", "cyan"),
+            "a" | "lib" | "so" => ("▤", "green"),
+            "py" => ("Py", "yellow"),
+            "rs" => ("Rs", "red"),
+            "sh" | "bat" | "cmd" => (">_", "green"),
+            _ => ("◇", "blue"),
         };
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let mark = if self.checked() { "✓ " } else { "" };
-        let mut spans =
-            vec![json!({"text":format!("{mark}{code}  {name}"),"fg":format!("ansi:{color}")})];
-        if let Some((add, del)) = self.counts {
-            if add > 0 {
-                spans.push(json!({"text":format!("  +{add}"),"fg":"ansi:green"}))
-            }
-            if del > 0 {
-                spans.push(json!({"text":format!(" −{del}"),"fg":"ansi:red"}))
-            }
-        }
-        if let Some(parent) = path.rsplit(['/', '\\']).nth(1) {
-            spans.push(json!({"text": format!("  {parent}"),"muted":true}));
+        let mut spans = vec![
+            json!({"text":format!("{mark}{glyph}  "),"fg":format!("ansi:{ink}"),"bold":true}),
+            json!({"text":name}),
+        ];
+        // The host divides space equally between the label and hover boxes.
+        // Keep the directory suffix visible and the full path on the status chip.
+        let available = width.saturating_sub(80) / 14;
+        let room = available.saturating_sub(name.chars().count() + glyph.len() + 4);
+        if !parent.is_empty() && room >= 4 {
+            let n = parent.chars().count();
+            let dir = if n > room {
+                format!("…{}", parent.chars().skip(n - room + 1).collect::<String>())
+            } else {
+                parent.to_owned()
+            };
+            spans.push(json!({"text":format!("  {dir}"),"dim":true}));
         }
         let mut row = vec![
             json!({"type":"box","style":"flush","id":format!("file-{id}"),"tooltip":path,"click":true,"activate":true,"selected":selected,
-                "children":[{"type":"text","tooltip":path,"spans":spans}]}),
+            "children":[{"type":"text","spans":spans}]}),
         ];
-        let actions = self.actions();
+        let mut actions = self.actions();
+        let mut tip = path.clone();
+        if let Some((add, del)) = self.counts {
+            tip.push_str(&format!("  +{add} −{del}"));
+        }
         if !actions.is_empty() {
+            if width >= 544 {
+                let (a, d) = self.counts.unwrap_or_default();
+                let mut stats = vec![];
+                if a > 0 {
+                    stats.push(json!({"text":format!("  +{a}"),"fg":"ansi:green"}));
+                }
+                if d > 0 {
+                    stats.push(json!({"text":format!(" −{d}"),"fg":"ansi:red"}));
+                }
+                actions.insert(
+                    0,
+                    if stats.is_empty() {
+                        text(" ")
+                    } else {
+                        json!({"type":"text","spans":stats})
+                    },
+                );
+            }
             row.push(json!({"type":"box","direction":"row","align":"center","gap":0,"reveal":"hover","children":actions}));
         }
-        line(row)
+        let status = if code.trim().is_empty() { "✓" } else { code };
+        row.push(json!({"type":"button","style":"chip","id":format!("status-{id}"),"text":status,"tooltip":tip}));
+        let mut line = line(row);
+        line["gap"] = json!(0);
+        line
     }
 }
 
@@ -168,7 +207,7 @@ impl Stage {
             &self.scope
         }
     }
-    pub(super) fn nodes(&self, nodes: &mut Vec<Value>, remote: bool) {
+    pub(super) fn nodes(&self, nodes: &mut Vec<Value>, remote: bool, width: usize) {
         if let Some((body, _)) = &self.pending {
             nodes.push(json!({"type":"box","id":"review","grow":true,"children":[text(body)]}));
             nodes.push(line(vec![
@@ -177,8 +216,29 @@ impl Stage {
             ]));
             return;
         }
+        let n = self.files().filter(|f| f.checked()).count();
+        let hint = t("panel.placeholder").replace(
+            "{shortcut}",
+            if cfg!(target_os = "macos") {
+                "⌘↩"
+            } else {
+                "Ctrl+Enter"
+            },
+        );
+        let empty = n == 0 && self.scope.is_empty();
+        let mut commit = icon("commit", "action.commit", "check");
+        commit["disabled"] = json!(empty || self.message.trim().is_empty());
+        let mut preview = icon("preview", "action.preview", "preview");
+        preview["disabled"] = json!(empty);
+        let selection = t("panel.selection")
+            .replace("{count}", &n.to_string())
+            .replace("{total}", &self.files().count().to_string());
+        commit["tooltip"] = json!(format!("{} · {selection}", t("action.commit")));
+        let label = format!("{}  ·  {n}/{}", self.data.location, self.files().count());
         let mut header = vec![
-            json!({"type":"text","spans":[{"text":self.data.location,"bold":true}]}),
+            json!({"type":"text","spans":[{"text":label,"bold":true}]}),
+            commit,
+            preview,
             icon("refresh", "panel.refresh", "refresh"),
             menu(
                 "bulk",
@@ -192,20 +252,28 @@ impl Stage {
             ),
         ];
         if remote {
-            header.push(button("update", "button.update"));
+            header.push(icon("update", "button.update", "download"));
         }
         nodes.push(line(header));
+        if self.advanced {
+            let scopes = self.scopes();
+            let options: Vec<_> = scopes.iter().map(|(_, s)| s).collect();
+            let selected = scopes.iter().position(|(k, _)| k == &self.scope);
+            nodes.push(json!({"type":"select","id":"scope","options":options,"value":selected,"tooltip":t("input.scope")}));
+        }
+        nodes.push(json!({"type":"input","id":"message","multiline":true,"minLines":1,"value":self.message,"placeholder":hint,"tooltip":t("input.message")}));
 
         let mut rows = Vec::new();
         // Winc limits a page to 4096 nodes. A native tree has its own item budget.
-        let visible = self
+        let row_nodes = self
             .data
             .groups
             .iter()
             .filter(|g| !self.collapsed.contains(&g.title))
-            .map(|g| g.files.len())
+            .flat_map(|g| &g.files)
+            .map(|f| 6 + usize::from(width >= 544) + usize::from(f.file && f.row.1 != "?"))
             .sum::<usize>();
-        let compact = visible * 6 + self.data.groups.len() * 4 > 4000;
+        let compact = row_nodes + self.data.groups.len() * 5 > 4000;
         if compact && let Some(f) = self.files().find(|f| f.row.0 == self.selected) {
             let mut actions = vec![text(&f.row.0)];
             actions.extend(f.actions());
@@ -216,7 +284,7 @@ impl Stage {
             let collapsed = self.collapsed.contains(&group.title);
             let arrow = if collapsed { "▸" } else { "▾" };
             let mut title = vec![
-                json!({"type":"button","id":format!("fold-{id}"),"subtle":true,"text":format!("{arrow}  {}  ({})",group.title,group.files.len())}),
+                json!({"type":"box","id":format!("fold-{id}"),"click":true,"children":[{"type":"text","spans":[{"text":format!("{arrow}  {}",group.title),"bold":true}]}]}),
             ];
             if group.files.iter().any(|f| f.checkable) {
                 title.push(menu(
@@ -224,6 +292,7 @@ impl Stage {
                     vec![t("action.stage-selected"), t("action.unstage-selected")],
                 ));
             }
+            title.push(json!({"type":"button","style":"chip","id":format!("count-{id}"),"text":group.files.len().to_string()}));
             rows.push(line(title));
             if collapsed {
                 continue;
@@ -243,7 +312,7 @@ impl Stage {
                     group
                         .files
                         .iter()
-                        .map(|file| file.node(file.row.0 == self.selected)),
+                        .map(|file| file.node(file.row.0 == self.selected, width)),
                 );
             }
         }
@@ -254,35 +323,7 @@ impl Stage {
                 "panel.clean"
             })))
         }
-        nodes.push(json!({"type":"box","id":"files","grow":true,"gap":2,"children":rows}));
-        let total = self.files().count();
-        let n = self.files().filter(|f| f.checked()).count();
-        let hint = t("panel.placeholder").replace(
-            "{shortcut}",
-            if cfg!(target_os = "macos") {
-                "⌘↩"
-            } else {
-                "Ctrl+Enter"
-            },
-        );
-        if self.advanced {
-            let scopes = self.scopes();
-            let options: Vec<_> = scopes.iter().map(|(_, s)| s).collect();
-            let selected = scopes.iter().position(|(k, _)| k == &self.scope);
-            nodes.push(json!({"type":"select","id":"scope","options":options,"value":selected,"tooltip":t("input.scope")}));
-        } else {
-            nodes.push(json!({"type":"text","muted":true,"text":t("panel.selection").replace("{count}",&n.to_string()).replace("{total}",&total.to_string())}));
-        }
-        let empty = n == 0 && self.scope.is_empty();
-        nodes.push(json!({"type":"input","id":"message","multiline":true,"minLines":3,"value":self.message,"placeholder":hint,"tooltip":t("input.message")}));
-        nodes.push(line(vec![
-            primary(
-                "commit",
-                "action.commit",
-                empty || self.message.trim().is_empty(),
-            ),
-            json!({"type":"button","id":"preview","text":t("action.preview"),"disabled":empty}),
-        ]));
+        nodes.push(json!({"type":"box","id":"files","grow":true,"gap":0,"children":rows}));
     }
 }
 
@@ -485,7 +526,7 @@ impl Sidebar {
                 let Some((op, k)) = id.split_once('-') else {
                     return Ok(false);
                 };
-                if matches!(op, "group" | "fold") {
+                if matches!(op, "group" | "fold" | "count") {
                     let group = self
                         .stage
                         .data
@@ -493,7 +534,7 @@ impl Sidebar {
                         .iter()
                         .find(|g| key(&g.title) == k)
                         .context(t("panel.stale"))?;
-                    if op == "fold" && method == "winc/click" {
+                    if matches!(op, "fold" | "count") && method == "winc/click" {
                         if !self.stage.collapsed.remove(&group.title) {
                             self.stage.collapsed.insert(group.title.clone());
                         }
@@ -513,7 +554,7 @@ impl Sidebar {
                         .context(t("panel.stale"))?;
                     let action = match (method, op) {
                         ("winc/click", "reset") if file.file && file.row.1 != "?" => "revert",
-                        ("winc/click", "file") if file.file => "select",
+                        ("winc/click", "file" | "status") if file.file => "select",
                         ("winc/activate", "file") if file.file => "open",
                         ("winc/click", "file") if file.folder && file.row.1 == "?" => "folder",
                         ("winc/change", "menu") => {

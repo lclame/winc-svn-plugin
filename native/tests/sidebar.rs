@@ -1447,3 +1447,35 @@ fn change_list_scrolls_without_checkboxes_or_pages() {
     assert!(!list.contains("checkbox"));
     assert!(node(&view, "next-files").is_none());
 }
+
+#[test]
+fn compact_changes_show_paths_and_trailing_status() {
+    let repo = Repo::new();
+    for parent in ["lib", "src"] {
+        std::fs::create_dir(repo.wc.join(parent)).unwrap();
+        repo.write(&format!("{parent}/Packet.h"), "new");
+        repo.svn(&["add", parent]);
+    }
+    repo.write("other.txt", "changed");
+    let mut h = Host::start(&repo);
+    h.render();
+    h.send(
+        "pageResized",
+        json!({"page":"svn","width":680.5,"height":900}),
+    );
+    let nodes = h.render();
+    let list = nodes.as_array().unwrap();
+    let at = |id: &str| list.iter().position(|n| n["id"] == id).unwrap();
+    assert!(at("message") < at("files"));
+    assert_eq!(node(&nodes, "message").unwrap()["minLines"], 1);
+    let rows = node(&nodes, "files").unwrap().to_string();
+    for parent in ["lib", "src"] {
+        assert!(rows.contains(&format!("  {parent}")));
+    }
+    let file = file_id(&nodes, "other.txt");
+    let status = file.replace("file-", "status-");
+    let chip = node(&nodes, &status).unwrap();
+    assert_eq!(chip["text"], "M");
+    assert!(chip["tooltip"].as_str().unwrap().starts_with("other.txt"));
+    assert!(node(&nodes, "commit").unwrap()["compact"] == true);
+}

@@ -222,6 +222,7 @@ struct Sidebar {
     scan_at: Option<Instant>,
     scan_id: Option<u64>,
     capped_width: bool,
+    changes_width: usize,
     splitter: splitter::Splitter,
     cancel: Arc<AtomicBool>,
     epoch: u64,
@@ -259,6 +260,7 @@ impl Sidebar {
             epoch: self.epoch,
             open: self.open,
             capped_width: self.capped_width,
+            changes_width: self.changes_width,
             splitter: std::mem::take(&mut self.splitter),
             cancel: self.cancel.clone(),
             limit: self.limit,
@@ -392,8 +394,15 @@ impl Sidebar {
                 let capped = p["width"].as_f64().is_some_and(|w| w >= 1200.0);
                 let changed = self.splitter.resize(&p["height"]) || self.capped_width != capped;
                 self.capped_width = capped;
+                // Recompute path labels only across width buckets, not on vertical resize.
+                let width = p["width"]
+                    .as_f64()
+                    .map_or(self.changes_width, |w| w.min(1200.) as usize / 16 * 16);
+                let resized = width != self.changes_width;
+                self.changes_width = width;
                 if method == "winc/pageResized" {
-                    return Ok(changed && self.open && matches!(self.tab, 1 | 2));
+                    return Ok(self.open
+                        && ((changed && matches!(self.tab, 1 | 2)) || (resized && self.tab == 0)));
                 }
                 self.open = true;
             }
@@ -588,7 +597,9 @@ impl Sidebar {
                     nodes.push(line(actions));
                 }
             }
-            _ => self.stage.nodes(&mut nodes, self.remote.is_some()),
+            _ => self
+                .stage
+                .nodes(&mut nodes, self.remote.is_some(), self.changes_width),
         }
         nodes
     }
