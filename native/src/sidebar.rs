@@ -396,10 +396,18 @@ impl Sidebar {
                 let capped = p["width"].as_f64().is_some_and(|w| w >= 1200.0);
                 let changed = self.splitter.resize(&p["height"]) || self.capped_width != capped;
                 self.capped_width = capped;
-                // Keep the status pinned to the actual content edge on resize.
+                // Only very narrow columns need an exact filename width.
                 let width = p["width"]
                     .as_f64()
-                    .map_or(self.changes_width.max(146), |w| w.clamp(1., 1200.) as usize);
+                    .map_or(self.changes_width.max(146), |w| {
+                        if w < staging::MIN_TREE_ROW as f64 {
+                            w as usize
+                        } else if w < 480. {
+                            staging::MIN_TREE_ROW
+                        } else {
+                            480
+                        }
+                    });
                 let resized = width != self.changes_width;
                 self.changes_width = width;
                 if method == "winc/pageResized" {

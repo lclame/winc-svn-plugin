@@ -60,53 +60,71 @@ impl File {
         }
     }
 
-    fn actions(&self) -> Vec<Value> {
-        let id = key(&self.row.0);
-        let mut actions = Vec::new();
-        if self.file && self.row.1 != "?" {
-            actions.push(row_icon(
-                format!("reset-{id}"),
-                t("action.revert-selected"),
-                "M6 5v6h6 M6 11l4-4a6 6 0 1 1-1 10",
-            ));
+    fn item(&self, prefix_status: bool) -> Value {
+        let path = &self.row.0;
+        let (parent, name) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
+        let prefix = if self.checked() { "✓ " } else { "" };
+        let status = if prefix_status {
+            format!("{} ", self.status())
+        } else {
+            String::new()
+        };
+        let mut tip = path.clone();
+        if let Some((add, del)) = self.counts {
+            tip.push_str(&format!("  +{add} −{del}"));
         }
-        if !self.menu().is_empty() {
-            actions.push(row_icon(
-                format!("menu-{id}"),
-                t("ui.more"),
-                "M5 8h1m3 0h10M5 12h1m3 0h10M5 16h1m3 0h10",
-            ));
-        }
-        actions
+        json!({"id":format!("file-{}",key(path)),"text":format!("{prefix}{status}{name}"),"detail":parent,
+              "file":name,"tooltip":tip})
     }
 
-    fn icon(&self, name: &str) -> &'static str {
-        if self.folder {
-            return r#"<path d="M1 7h5l2 2h7v9H1z" fill="none" stroke="currentColor"/>"#;
-        }
-        let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-        match ext.to_ascii_lowercase().as_str() {
-            "c" => r#"<text x="0" y="17" font-weight="bold">C</text>"#,
-            "cc" | "cpp" | "cxx" => {
-                r#"<text x="0" y="16" font-size="9" font-weight="bold">C++</text>"#
+    fn row(&self, selected: bool, width: usize) -> Value {
+        let item = self.item(false);
+        let id = key(&self.row.0);
+        let mut tail = Vec::new();
+        if selected {
+            if self.file && self.row.1 != "?" {
+                tail.push(row_icon(
+                    format!("reset-{id}"),
+                    t("action.revert-selected"),
+                    "M6 5v6h6 M6 11l4-4a6 6 0 1 1-1 10",
+                ));
             }
-            "h" | "hh" | "hpp" | "hxx" => r#"<text x="0" y="17" font-weight="bold">h</text>"#,
-            "a" | "lib" | "so" | "dll" => {
-                r#"<path d="M1 8h10v11H1zM4 8V5h10v11h-3M3 12h6m-6 3h6" fill="none" stroke="currentColor"/>"#
-            }
-            "json" | "jsonc" => r#"<text x="0" y="16" font-size="12">{}</text>"#,
-            "sh" | "bat" | "ps1" => {
-                r#"<path d="M1 7l5 5-5 5m6 0h7" fill="none" stroke="currentColor" stroke-width="1.5"/>"#
-            }
-            _ => {
-                r#"<path d="M1 5h8l4 4v10H1zM9 5v4h4M4 12h6m-6 3h5" fill="none" stroke="currentColor"/>"#
+            if !self.menu().is_empty() {
+                tail.push(row_icon(
+                    format!("menu-{id}"),
+                    t("ui.more"),
+                    "M5 8h1m3 0h10M5 12h1m3 0h10M5 16h1m3 0h10",
+                ));
             }
         }
+        let status = self.status();
+        let used = STATUS_WIDTH + tail.len() * ROW_HEIGHT;
+        let mut mark = label(STATUS_WIDTH, status, true);
+        mark["id"] = json!(format!("status-{id}"));
+        tail.push(mark);
+
+        // A tree needs at least 160px. Below that it would wrap the actions
+        // onto another line. Keep a clipped filename and a full-path tooltip.
+        let head = if width < MIN_TREE_ROW {
+            let room = width.saturating_sub(used).max(1);
+            let mut name = label(room, item["text"].as_str().unwrap(), false);
+            name["hotspots"] = json!([{"id":item["id"], "tooltip":item["tooltip"],
+                "x":0,"y":0,"w":room,"h":ROW_HEIGHT}]);
+            name
+        } else {
+            let active = selected.then_some(&item["id"]);
+            json!({"type":"tree","id":item["id"],"selected":active,"items":[item]})
+        };
+        tail.insert(0, head);
+        json!({"type":"box","direction":"row","gap":0,"children":tail})
     }
 }
 
+// The native tree and all its siblings share the same intrinsic height.
+// maxHeight creates a scrollable viewport in Winc, so never use it here.
 const ROW_HEIGHT: usize = 24;
 const STATUS_WIDTH: usize = 18;
+pub(super) const MIN_TREE_ROW: usize = 160 + 2 * ROW_HEIGHT + STATUS_WIDTH;
 
 fn row_icon(id: String, tooltip: &str, path: &str) -> Value {
     let source = format!(
@@ -116,88 +134,49 @@ fn row_icon(id: String, tooltip: &str, path: &str) -> Value {
         "hotspots":[{"id":id,"tooltip":tooltip,"x":0,"y":0,"w":ROW_HEIGHT,"h":ROW_HEIGHT}]})
 }
 
-fn xml(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-// The native tree reserves a disclosure gutter even at depth zero. Draw
-// the icon and text together at x=0; keep controls outside the text clip.
-fn file_rows(files: &[File], selected: bool, width: usize) -> Value {
-    use std::fmt::Write as _;
-    let mut parts = if selected {
-        files[0].actions()
+fn label(width: usize, text: &str, center: bool) -> Value {
+    let (x, anchor) = if center {
+        (width / 2, "middle")
     } else {
-        Vec::new()
+        (2, "start")
     };
-    let room = width
-        .saturating_sub(STATUS_WIDTH + parts.len() * ROW_HEIGHT)
-        .max(1);
-    let height = files.len() * ROW_HEIGHT;
-    let mut labels = String::new();
-    let mut marks = String::new();
-    let mut hits = Vec::with_capacity(files.len());
-    if selected {
-        labels.push_str(r#"<rect width="100%" height="24" rx="4" fill-opacity="0.12"/>"#);
-    }
-    for (i, file) in files.iter().enumerate() {
-        let path = &file.row.0;
-        let (parent, name) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
-        let y = i * ROW_HEIGHT;
-        let prefix = if file.checked() { "✓ " } else { "" };
-        let mut tip = path.clone();
-        if let Some((add, del)) = file.counts {
-            let _ = write!(tip, "  +{add} −{del}");
-        }
-        let _ = write!(
-            labels,
-            r#"<g transform="translate(0 {y})">{}<text x="19" y="17">{prefix}{}<tspan dx="6" fill-opacity=".62" font-size="12">{}</tspan></text></g>"#,
-            file.icon(name),
-            xml(name),
-            xml(parent)
-        );
-        let _ = write!(
-            marks,
-            r#"<text x="9" y="{}" text-anchor="middle">{}</text>"#,
-            y + 17,
-            xml(file.status())
-        );
-        hits.push(json!({"id":format!("file-{}",key(path)),"tooltip":tip,"x":0,"y":y,"w":room,"h":ROW_HEIGHT}));
-    }
-    let image = |width: usize, body: String| {
-        let source = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" fill="currentColor" font-size="13">{body}</svg>"#
-        );
-        json!({"type":"svg","width":width,"height":height,"source":source})
-    };
-    let mut head = image(room, labels);
-    head["hotspots"] = Value::Array(hits);
-    head["alt"] = json!(files[0].row.0);
-    parts.insert(0, head);
-    let mut status = image(STATUS_WIDTH, marks);
-    status["id"] = json!(format!("status-{}", key(&files[0].row.0)));
-    status["alt"] = json!(files[0].status());
-    parts.push(status);
-    json!({"type":"box","direction":"row","gap":0,"children":parts})
+    let escaped = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let source = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="24"><text x="{x}" y="17" font-size="13" text-anchor="{anchor}" fill="currentColor">{escaped}</text></svg>"#
+    );
+    json!({"type":"svg","width":width,"height":ROW_HEIGHT,"source":source,"alt":text})
 }
 
 impl Group {
-    fn append_rows(&self, rows: &mut Vec<Value>, selected: &str, width: usize) {
-        // Keep the SVGs and page node count bounded. Splitting only the
-        // affected chunk lets Winc reuse all other images on selection.
-        for chunk in self.files.chunks(16) {
-            if let Some(i) = chunk.iter().position(|f| f.row.0 == selected) {
-                if i > 0 {
-                    rows.push(file_rows(&chunk[..i], false, width));
-                }
-                rows.push(file_rows(&chunk[i..=i], true, width));
-                if i + 1 < chunk.len() {
-                    rows.push(file_rows(&chunk[i + 1..], false, width));
-                }
-            } else {
-                rows.push(file_rows(chunk, false, width));
+    fn append_rows(
+        &self,
+        rows: &mut Vec<Value>,
+        id: &str,
+        selected: &str,
+        width: usize,
+        dense: bool,
+    ) {
+        if !dense {
+            rows.extend(self.files.iter().map(|f| f.row(f.row.0 == selected, width)));
+            return;
+        }
+        // Winc 0.4 drops nodes after 4096. Use native batches for very large
+        // lists, keeping the status in the label and the active actions visible.
+        let append = |rows: &mut Vec<Value>, part: &str, files: &[File]| {
+            for (i, chunk) in files.chunks(5000).enumerate() {
+                let items: Vec<_> = chunk.iter().map(|f| f.item(true)).collect();
+                rows.push(json!({"type":"tree","id":format!("changes-{id}-{part}-{i}"),"items":items,"selected":null}));
             }
+        };
+        if let Some(index) = self.files.iter().position(|f| f.row.0 == selected) {
+            append(rows, "before", &self.files[..index]);
+            rows.push(self.files[index].row(true, width));
+            append(rows, "after", &self.files[index + 1..]);
+        } else {
+            append(rows, "before", &self.files);
         }
     }
 }
@@ -350,6 +329,14 @@ impl Stage {
         nodes.push(json!({"type":"input","id":"message","multiline":true,"minLines":1,"value":self.message,"placeholder":hint,"tooltip":t("input.message")}));
 
         let mut rows = Vec::new();
+        let visible = self
+            .data
+            .groups
+            .iter()
+            .filter(|g| !self.collapsed.contains(&g.title))
+            .map(|g| g.files.len())
+            .sum::<usize>();
+        let dense = visible * 3 + self.data.groups.len() * 5 > 4000;
         for group in &self.data.groups {
             let id = key(&group.title);
             let collapsed = self.collapsed.contains(&group.title);
@@ -368,7 +355,7 @@ impl Stage {
             if collapsed {
                 continue;
             }
-            group.append_rows(&mut rows, &self.selected, width);
+            group.append_rows(&mut rows, &id, &self.selected, width, dense);
         }
         if rows.is_empty() {
             rows.push(text(t(if self.data.location.is_empty() {
@@ -499,9 +486,20 @@ impl Sidebar {
 
     pub(super) fn stage_event(&mut self, method: &str, p: &Value) -> Result<bool> {
         let id = p["id"].as_str().unwrap_or_default();
+        if method == "winc/change" && (id.starts_with("file-") || id.starts_with("changes-")) {
+            return Ok(false);
+        }
         if matches!(method, "winc/click" | "winc/activate" | "winc/submit") {
             self.stage.pick = None;
         }
+        let id = if id.starts_with("changes-") && matches!(method, "winc/click" | "winc/activate") {
+            let Some(item) = p["item"].as_str().filter(|v| v.starts_with("file-")) else {
+                return Ok(false);
+            };
+            item
+        } else {
+            id
+        };
         let value = &p["value"];
         if self.stage.confirming() {
             if method == "winc/click" && id == "confirm" {
