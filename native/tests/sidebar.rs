@@ -200,7 +200,8 @@ fn commit_needs_approval_of_the_current_selection() {
     let mut host = Host::start(&repo);
     let nodes = host.render();
     assert!(!nodes.to_string().contains("checkbox"));
-    let id = file_id(&nodes, "other.txt");
+    let id = select_file(&mut host, &nodes, "other.txt");
+    let nodes = host.render();
     let menu = id.replace("file-", "menu-");
     let nodes = host.change(&menu, option(&nodes, &menu, "Stage"));
     assert!(node(&nodes, &menu).unwrap().to_string().contains("Unstage"));
@@ -309,16 +310,9 @@ fn file_menu_and_clicks_use_the_selected_row() {
     repo.write("other.txt", "new value");
     let mut host = Host::start(&repo);
     let nodes = host.render();
-    let row = node(&nodes, "files").unwrap()["children"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|n| n["children"].as_array().into_iter().flatten())
-        .find(|n| n["tooltip"] == "other.txt")
-        .unwrap();
-    let key = row["id"].as_str().unwrap().strip_prefix("file-").unwrap();
-    let id = format!("file-{key}");
-    host.send("click", json!({"page":"svn","id":id}));
+    let id = select_file(&mut host, &nodes, "other.txt");
+    let nodes = host.render();
+    let key = id.strip_prefix("file-").unwrap();
     loop {
         let msg = host
             .out
@@ -535,8 +529,8 @@ while test ! -e "$4.close" && test "$i" -lt 120; do /bin/sleep 0.1; i=$((i+1)); 
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     let mut host = Host::start(&repo);
     let view = host.render();
-    let row = &node(&view, "files").unwrap()["children"][1]["children"][0];
-    host.click(row["id"].as_str().unwrap());
+    select_file(&mut host, &view, "other.txt");
+    host.render();
     let start = Instant::now();
     let read = repo.wc.join("other.txt.base");
     while !read.exists() {
@@ -1199,18 +1193,8 @@ fn ssh_reuses_tabs_diff_history_and_selected_commit() {
         node(&files, "tabs").unwrap()["titles"],
         json!(["Changes", "Log", "History", "Info"])
     );
-    let items = node(&files, "files").unwrap()["children"]
-        .as_array()
-        .unwrap();
-    let check = items
-        .iter()
-        .flat_map(|n| n["children"].as_array().unwrap())
-        .find(|n| n["tooltip"] == FILE)
-        .unwrap()["id"]
-        .as_str()
-        .unwrap();
-    let id = check.to_string();
-    h.send("click", json!({"page":"svn","id":id}));
+    let check = select_file(&mut h, &files, FILE);
+    let files = h.ssh_page(&repo);
     let diff = h.ssh(&repo, "winc/showDiff");
     assert_eq!(
         diff["params"]["right"],
@@ -1275,16 +1259,7 @@ fn ssh_gbk_decodes_only_base_and_keeps_remote_editor() {
     std::fs::write(repo.wc.join(FILE), b"\xd6\xd0\xce\xc4\xb8\xc4\n").unwrap();
     let mut h = Host::start(&repo);
     let files = h.switch_to_ssh(&repo);
-    let check = node(&files, "files").unwrap()["children"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|n| n["children"].as_array().unwrap())
-        .find(|n| n["tooltip"] == FILE)
-        .unwrap()["id"]
-        .as_str()
-        .unwrap();
-    h.send("click", json!({"page":"svn","id":check.to_string()}));
+    select_file(&mut h, &files, FILE);
     let diff = h.ssh(&repo, "winc/showDiff");
     assert_eq!(diff["params"]["left"]["text"], "中文\n");
     assert_eq!(
@@ -1380,17 +1355,23 @@ fn ssh_disconnect_cancels_review_and_discards_old_responses() {
     assert!(repo.svn(&["status"]).contains("other.txt"));
 }
 
-fn file_id(nodes: &Value, path: &str) -> String {
-    node(nodes, "files").unwrap()["children"]
+fn select_file(host: &mut Host, nodes: &Value, path: &str) -> String {
+    for tree in node(nodes, "files").unwrap()["children"]
         .as_array()
         .unwrap()
-        .iter()
-        .flat_map(|n| n["children"].as_array().into_iter().flatten())
-        .find(|n| n["tooltip"] == path)
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_string()
+    {
+        if let Some(item) = tree["items"].as_array().into_iter().flatten().find(|item| {
+            let tip = item["tooltip"].as_str().unwrap_or_default();
+            tip == path || tip.strip_prefix(path).is_some_and(|v| v.starts_with("  +"))
+        }) {
+            host.send(
+                "click",
+                json!({"page":"svn","id":tree["id"],"item":item["id"]}),
+            );
+            return item["id"].as_str().unwrap().to_string();
+        }
+    }
+    panic!("missing tree item: {path}");
 }
 
 fn option(nodes: &Value, id: &str, label: &str) -> Value {
@@ -1417,8 +1398,9 @@ fn ssh_save_merges_paths_and_reset_requires_review() {
     let view = h.ssh_page(&repo);
     assert!(view.to_string().contains(FILE));
     assert!(!view.to_string().contains("new.txt"));
-    assert!(view.to_string().contains("\"reveal\":\"hover\""));
-    let reset = file_id(&view, "other.txt").replace("file-", "reset-");
+    let reset = select_file(&mut h, &view, "other.txt").replace("file-", "reset-");
+    let selected = h.ssh_page(&repo);
+    assert!(node(&selected, &reset).is_some());
     assert!(node(&h.click(&reset), "confirm").is_some());
     h.click("cancel");
     assert_eq!(
@@ -1461,7 +1443,7 @@ fn compact_changes_show_paths_and_trailing_status() {
     h.render();
     h.send(
         "pageResized",
-        json!({"page":"svn","width":680.5,"height":900}),
+        json!({"page":"svn","width":320.5,"height":900}),
     );
     let nodes = h.render();
     let list = nodes.as_array().unwrap();
@@ -1472,35 +1454,47 @@ fn compact_changes_show_paths_and_trailing_status() {
     for parent in ["lib", "src"] {
         assert!(rows.contains(&format!("\"detail\":\"{parent}\"")));
     }
-    let file = file_id(&nodes, "other.txt");
+    let file = select_file(&mut h, &nodes, "other.txt");
+    let selected = h.render();
     let status = file.replace("file-", "status-");
-    let chip = node(&nodes, &status).unwrap();
-    assert_eq!(chip["text"], "M");
-    assert!(chip["tooltip"].as_str().unwrap().starts_with("other.txt"));
+    assert_eq!(node(&selected, &status).unwrap()["text"], "M");
     assert!(node(&nodes, "commit").unwrap()["compact"] == true);
 }
 
 #[test]
-fn narrow_changes_use_single_line_native_marks() {
+fn selected_actions_precede_status_at_every_width() {
     let repo = Repo::new();
     repo.write("other.txt", "change");
+    repo.write(FILE, "second");
     let mut h = Host::start(&repo);
-    h.render();
-    for width in [320, 240] {
+    let nodes = h.render();
+    let initial = node(&nodes, "files").unwrap().to_string();
+    assert!(!initial.contains("reset-") && !initial.contains("menu-"));
+    assert!(initial.contains("modified"));
+    let id = select_file(&mut h, &nodes, "other.txt");
+    let mut view = h.render();
+    let menu = id.replace("file-", "menu-");
+    for width in [320, 240, 680] {
         h.send("pageResized", json!({"page":"svn","width":width}));
-        let view = h.render();
-        let tree = &node(&view, "files").unwrap()["children"][1];
-        assert_eq!(tree["type"], "tree");
-        assert!(tree.get("scrollX").is_none());
-        let item = &tree["items"][0];
-        assert_eq!(item["mark"], "modified");
-        assert_eq!(item["text"], "other.txt");
-        h.send(
-            "click",
-            json!({"page":"svn","id":tree["id"],"item":item["id"]}),
-        );
-        let selected = h.render();
-        let menu = item["id"].as_str().unwrap().replace("file-", "menu-");
-        assert!(node(&selected, &menu).is_some());
+        view = h.render();
+        let list = node(&view, "files").unwrap();
+        let row = list["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["children"][0]["id"] == id)
+            .unwrap();
+        let parts = row["children"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "tree");
+        assert_eq!(parts[1]["id"], id.replace("file-", "reset-"));
+        assert_eq!(parts[2]["id"], menu);
+        assert_eq!(parts[3]["text"], "M");
+        assert_eq!(view.to_string().matches(&menu).count(), 1);
+        assert!(!view.to_string().contains("reveal"));
+        assert!(list.to_string().contains(FILE));
     }
+    let other = select_file(&mut h, &view, FILE);
+    let switched = h.render();
+    assert!(node(&switched, &menu).is_none());
+    assert!(node(&switched, &other.replace("file-", "menu-")).is_some());
 }

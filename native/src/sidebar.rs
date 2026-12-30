@@ -394,10 +394,16 @@ impl Sidebar {
                 let capped = p["width"].as_f64().is_some_and(|w| w >= 1200.0);
                 let changed = self.splitter.resize(&p["height"]) || self.capped_width != capped;
                 self.capped_width = capped;
-                // Recompute path labels only across width buckets, not on vertical resize.
-                let width = p["width"]
-                    .as_f64()
-                    .map_or(self.changes_width, |w| w.min(1200.) as usize / 16 * 16);
+                // Native trees resize themselves. Only redraw when the toolbar or row controls change.
+                let width = p["width"].as_f64().map_or(self.changes_width, |w| {
+                    if w < 288. {
+                        0
+                    } else if w < 480. {
+                        288
+                    } else {
+                        480
+                    }
+                });
                 let resized = width != self.changes_width;
                 self.changes_width = width;
                 if method == "winc/pageResized" {
