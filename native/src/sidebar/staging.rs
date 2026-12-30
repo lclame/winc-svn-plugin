@@ -107,9 +107,10 @@ impl File {
                 }
             }
         }
-        // A native chip uses the theme's ordinary text on every row, including
-        // the active one. Keep the same tree inset and trailing edge throughout.
-        row.push(json!({"type":"button","style":"chip","id":format!("status-{}",key(&self.row.0)),"text":self.status()}));
+        // Winc 0.4 measures a subtle button at 28px, just like Reset and
+        // More. A disabled label has no fill, stroke, or hover decoration.
+        row.push(json!({"type":"button","subtle":true,"disabled":true,
+            "id":format!("status-{}",key(&self.row.0)),"text":self.status()}));
         json!({"type":"box","direction":"row","gap":0,"children":row})
     }
 }
@@ -137,7 +138,11 @@ impl Group {
         };
         if let Some(index) = self.files.iter().position(|f| f.row.0 == selected) {
             append(rows, "before", &self.files[..index]);
-            rows.push(self.files[index].row(true, width));
+            // Batched native trees have 24px items. Match their stride even
+            // when the active item is split out for inline controls.
+            let mut active = self.files[index].row(true, width);
+            active["maxHeight"] = json!(24);
+            rows.push(active);
             append(rows, "after", &self.files[index + 1..]);
         } else {
             append(rows, "before", &self.files);
@@ -556,11 +561,9 @@ impl Sidebar {
                     }
                     let action = match (method, op) {
                         ("winc/click", "reset") if file.file && file.row.1 != "?" => "revert",
-                        ("winc/click", "file" | "status") if file.file => "select",
+                        ("winc/click", "file") if file.file => "select",
                         ("winc/activate", "file") if file.file => "open",
-                        ("winc/click", "file" | "status") if file.folder && file.row.1 == "?" => {
-                            "folder"
-                        }
+                        ("winc/click", "file") if file.folder && file.row.1 == "?" => "folder",
                         ("winc/change", "menu") => {
                             let index = value.as_u64().context("Invalid menu")? as usize;
                             file.menu().get(index).context(t("panel.stale"))?.0

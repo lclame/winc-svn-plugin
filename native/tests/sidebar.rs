@@ -1471,6 +1471,13 @@ fn change_list_scrolls_without_checkboxes_or_pages() {
         "?"
     );
     assert!(node(&selected, &file.replace("file-", "reset-")).is_none());
+    let active = node(&selected, "files").unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["children"][0]["id"] == file)
+        .unwrap();
+    assert_eq!(active["maxHeight"], 24);
 }
 
 #[test]
@@ -1535,7 +1542,10 @@ fn selected_actions_keep_native_status_at_every_width() {
         assert_eq!(parts[2]["id"], menu);
         assert!(parts[0]["items"][0].get("mark").is_none());
         assert_eq!(parts.len(), 4);
-        assert_eq!(parts[3]["style"], "chip");
+        assert_eq!(parts[3]["type"], "button");
+        assert_eq!(parts[3]["subtle"], true);
+        assert_eq!(parts[3]["disabled"], true);
+        assert!(parts[3].get("style").is_none());
         assert_eq!(parts[3]["text"], "M");
         assert_eq!(
             &parts[3],
