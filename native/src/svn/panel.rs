@@ -46,6 +46,7 @@ pub struct Backend {
     limit: usize,
     log: Log,
     rows: Vec<Row>,
+    root_revision: String,
     cache: HashMap<String, (Stamp, Option<Counts>)>,
     remote_counts: HashMap<String, (String, Option<Counts>)>,
     pending_stats: Vec<String>,
@@ -61,6 +62,7 @@ impl Backend {
             limit,
             log: Log::default(),
             rows: Vec::new(),
+            root_revision: String::new(),
             cache: HashMap::new(),
             remote_counts: Default::default(),
             pending_stats: Vec::new(),
@@ -206,25 +208,59 @@ impl Backend {
     }
 
     fn refresh(&mut self) -> Result<Value> {
-        if let Some((_, names)) = self.inflight.take() {
-            self.pending_stats.extend(names);
-        }
-        for name in self.pending_stats.drain(..) {
-            self.remote_counts.remove(&name);
-        }
+        self.snapshot(None, None)
+    }
+
+    pub fn scanned(&mut self, xml: &str) -> Result<Value> {
+        self.snapshot(None, Some(xml))
+    }
+
+    pub fn saved(&mut self, path: &str) -> Result<Value> {
+        ensure!(
+            self.svn.remote.is_some() && path != "." && !self.root_revision.is_empty(),
+            t("panel.stale")
+        );
+        self.snapshot(Some(path), None)
+    }
+
+    fn snapshot(&mut self, single: Option<&str>, status: Option<&str>) -> Result<Value> {
         let svn = &self.svn;
-        let xml = svn.xml(&["info", "--xml", "--", "."])?;
-        let info = Document::parse(&xml)?;
-        let entry = info
-            .descendants()
-            .find(|n| n.has_tag_name("entry"))
-            .context("Missing SVN info entry")?;
-        let revision = entry.attribute("revision").unwrap_or("?");
-        let url = child_text(entry, "relative-url");
-        let location = format!("{}  ·  r{revision}", unquote(url)?);
         let mut revisions = HashMap::new();
-        let mut rows = svn.changes_with_revisions(".", &mut revisions)?;
-        let mut old_counts = std::mem::take(&mut self.remote_counts);
+        let mut rows = if let Some(xml) = status {
+            svn.parse_status(xml, &mut revisions)?
+        } else {
+            svn.changes_with_revisions(single.unwrap_or("."), &mut revisions)?
+        };
+        let mut old_counts = HashMap::new();
+        let mut location = String::new();
+        if let Some(name) = single {
+            ensure!(rows.iter().all(|row| row.0 == name), t("panel.stale"));
+            // Preserve unrelated results from the same in-flight batch.
+            if let Some((_, names)) = &mut self.inflight {
+                names.retain(|n| n != name);
+            }
+            self.pending_stats.retain(|n| n != name);
+            self.remote_counts.remove(name);
+        } else {
+            if let Some((_, names)) = self.inflight.take() {
+                self.pending_stats.extend(names);
+            }
+            for name in self.pending_stats.drain(..) {
+                self.remote_counts.remove(&name);
+            }
+            let xml = svn.xml(&["info", "--xml", "--", "."])?;
+            let info = Document::parse(&xml)?;
+            let entry = info
+                .descendants()
+                .find(|n| n.has_tag_name("entry"))
+                .context("Missing SVN info entry")?;
+            let revision = entry.attribute("revision").unwrap_or("?");
+            let url = child_text(entry, "relative-url");
+            location = format!("{}  ·  r{revision}", unquote(url)?);
+            self.root_revision = revision.into();
+            old_counts = std::mem::take(&mut self.remote_counts);
+        }
+        let revision = self.root_revision.as_str();
         rows.sort_by_cached_key(|(path, code, _)| (code == "?", path.to_lowercase()));
         let mut kinds = Vec::new();
         let mut counts = HashMap::new();
@@ -340,7 +376,14 @@ impl Backend {
                     || (group.is_empty() && (tracked(code) || matches!(code.as_str(), "?" | "!"))));
             groups[index].1.push(json!({"row":row, "file":file, "folder":folder, "checkable":checkable, "counts":counts.get(name)}));
         }
-        self.rows = rows;
+        if let Some(name) = single {
+            self.rows.retain(|r| r.0 != name);
+            self.rows.extend(rows);
+            self.rows
+                .sort_by_cached_key(|(path, code, _)| (code == "?", path.to_lowercase()));
+        } else {
+            self.rows = rows;
+        }
         let groups: Vec<_> = groups
             .into_iter()
             .map(|(title, files)| json!({"title":title,"files":files}))

@@ -68,7 +68,15 @@ impl Svn {
             "--",
             &peg(target),
         ])?;
-        let document = Document::parse(&xml)?;
+        self.parse_status(&xml, revisions)
+    }
+
+    pub(super) fn parse_status(
+        &self,
+        xml: &str,
+        revisions: &mut std::collections::HashMap<String, String>,
+    ) -> Result<Vec<Row>> {
+        let document = Document::parse(xml)?;
         let mut rows = Vec::new();
         for group in document
             .root_element()

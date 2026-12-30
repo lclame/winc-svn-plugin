@@ -206,6 +206,28 @@ impl Remote {
         for name in names {
             argv.push(format!("./{}", self.relative(name)?));
         }
+        self.background(argv)
+    }
+
+    pub fn scan(&self) -> Result<u64> {
+        self.background(
+            [
+                "svn",
+                "--non-interactive",
+                "status",
+                "--xml",
+                "--ignore-externals",
+                "--depth",
+                "infinity",
+                "--",
+                "./.@",
+            ]
+            .map(String::from)
+            .to_vec(),
+        )
+    }
+
+    fn background(&self, argv: Vec<String>) -> Result<u64> {
         let id = STATS_ID + NEXT.fetch_add(1, Ordering::Relaxed);
         let body=json!({"jsonrpc":"2.0","method":"winc/run","id":id,
             "params":{"cwd":{"remote":{"host":self.host,"path":self.root}},"argv":argv,"stdin":"","timeout":60}}).to_string();

@@ -62,7 +62,6 @@ pub fn run() -> Result<()> {
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
         let mut epoch = 0;
-        let mut refresh_pending: Option<Arc<AtomicBool>> = None;
         let mut host = Value::Null;
         let mut cancel = Arc::new(AtomicBool::new(false));
         loop {
@@ -106,23 +105,7 @@ pub fn run() -> Result<()> {
                 cancel = Arc::new(AtomicBool::new(false));
             }
             // Keep reading RPC replies while the sidebar processes queued UI events.
-            // A save may also trigger a burst of watcher notifications. Keep
-            // just the latest queued refresh, never skip a user command.
-            let stale = if host.is_string()
-                && matches!(&msg,Ok(Some(m)) if matches!(m["method"].as_str(),Some("winc/documentSaved"|"winc/filesChanged")))
-            {
-                let flag = Arc::new(AtomicBool::new(false));
-                if let Some(old) = refresh_pending.replace(flag.clone()) {
-                    old.store(true, Ordering::Release);
-                }
-                Some(flag)
-            } else {
-                if matches!(&msg,Ok(Some(m)) if m["method"].is_string()) {
-                    refresh_pending = None;
-                }
-                None
-            };
-            if tx.send((msg, cancel.clone(), epoch, stale)).is_err() || done {
+            if tx.send((msg, cancel.clone(), epoch)).is_err() || done {
                 remote::invalidate();
                 break;
             }
@@ -131,6 +114,7 @@ pub fn run() -> Result<()> {
     let mut page = Sidebar::default();
     loop {
         // A double click opens the file without leaving an unwanted diff behind.
+        let scan = if page.can_scan() { page.scan_at } else { None };
         let deadline = page
             .preview
             .as_ref()
@@ -145,12 +129,20 @@ pub fn run() -> Result<()> {
                     && page.error.is_empty()
                     && page.backend.as_ref().is_some_and(Backend::has_stats))
                 .then(|| Instant::now() + std::time::Duration::from_millis(100))
-            });
+            })
+            .into_iter()
+            .chain(scan)
+            .min();
         let message = if let Some(deadline) = deadline {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(msg) => msg,
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
+                    if scan == Some(deadline) {
+                        page.next_scan();
+                        page.scan_id = page.remote.as_ref().unwrap().scan().ok();
+                        continue;
+                    }
                     if page.splitter.deadline() == Some(deadline) {
                         page.splitter.expire_hover()?;
                         continue;
@@ -172,15 +164,26 @@ pub fn run() -> Result<()> {
         } else {
             rx.recv()?
         };
-        let (message, cancel, epoch, stale) = message;
-        if stale.is_some_and(|s| s.load(Ordering::Acquire)) {
-            continue;
-        }
+        let (message, cancel, epoch) = message;
         page.epoch = epoch;
         page.cancel = cancel;
         let Some(msg) = message? else { break };
         if msg["method"].is_null() && msg["id"].as_u64().is_some_and(|id| id >= remote::STATS_ID) {
-            page.fill_stats(&msg)?;
+            if page.scan_id.is_some_and(|id| msg["id"] == id) {
+                page.scan_id = None;
+                if page.can_scan() {
+                    match page.finish_scan(&msg["result"]) {
+                        Ok(true) => render(page.nodes())?,
+                        Ok(false) => {}
+                        Err(e) => send(
+                            "winc/notify",
+                            json!({"message":e.to_string(),"level":"error"}),
+                        )?,
+                    }
+                }
+            } else {
+                page.fill_stats(&msg)?;
+            }
             continue;
         }
         if let Some(err) = msg["error"]["message"].as_str() {
@@ -216,6 +219,8 @@ pub fn run() -> Result<()> {
 #[derive(Default)]
 struct Sidebar {
     open: bool,
+    scan_at: Option<Instant>,
+    scan_id: Option<u64>,
     capped_width: bool,
     splitter: splitter::Splitter,
     cancel: Arc<AtomicBool>,
@@ -237,6 +242,18 @@ struct Sidebar {
 }
 
 impl Sidebar {
+    fn can_scan(&self) -> bool {
+        self.open
+            && self.tab == 0
+            && self.remote.is_some()
+            && self.backend.is_some()
+            && !self.stage.confirming()
+            && self.error.is_empty()
+    }
+    fn next_scan(&mut self) {
+        self.scan_id = None;
+        self.scan_at = Some(Instant::now() + std::time::Duration::from_secs(60));
+    }
     fn workspace(&mut self, place: &Value) {
         *self = Self {
             epoch: self.epoch,
@@ -329,6 +346,13 @@ impl Sidebar {
     }
 
     fn event(&mut self, method: &str, p: &Value) -> Result<bool> {
+        if matches!(
+            method,
+            "winc/pageClosed" | "winc/connectionChanged" | "winc/action"
+        ) || (method == "winc/change" && p["id"] == "tabs")
+        {
+            self.scan_id = None;
+        }
         match method {
             "winc/initialize" | "winc/settingsChanged" => {
                 let s = &p["settings"];
@@ -417,6 +441,19 @@ impl Sidebar {
             {
                 self.show(self.tab, None)?;
             }
+            "winc/documentSaved" if self.remote.is_some() => {
+                if !self.can_scan() {
+                    return Ok(false);
+                }
+                let Some(name) = self.editor_path(p).filter(|n| n != ".") else {
+                    return Ok(false);
+                };
+                self.scan_id = None;
+                if self.saved(&name).is_err() {
+                    self.refresh(false)?
+                }
+            }
+            "winc/filesChanged" if self.remote.is_some() => return Ok(false),
             "winc/documentSaved" | "winc/filesChanged"
                 if self.open
                     && self.backend.is_some()

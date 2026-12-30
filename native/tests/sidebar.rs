@@ -199,16 +199,11 @@ fn commit_needs_approval_of_the_current_selection() {
     repo.write("other.txt", "edit");
     let mut host = Host::start(&repo);
     let nodes = host.render();
-    let check = node(&nodes, "files").unwrap()["children"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|n| n["children"].as_array().into_iter().flatten())
-        .find(|n| n["type"] == "checkbox" && n["tooltip"] == "other.txt")
-        .unwrap();
-    let id = check["id"].as_str().unwrap();
-    let nodes = host.change(id, json!(true));
-    assert_eq!(node(&nodes, id).unwrap()["value"], true);
+    assert!(!nodes.to_string().contains("checkbox"));
+    let id = file_id(&nodes, "other.txt");
+    let menu = id.replace("file-", "menu-");
+    let nodes = host.change(&menu, option(&nodes, &menu, "Stage"));
+    assert!(node(&nodes, &menu).unwrap().to_string().contains("Unstage"));
     host.send(
         "input",
         json!({"page":"svn","tab":7,"id":"message","value":"first draft"}),
@@ -321,7 +316,7 @@ fn file_menu_and_clicks_use_the_selected_row() {
         .flat_map(|n| n["children"].as_array().into_iter().flatten())
         .find(|n| n["tooltip"] == "other.txt")
         .unwrap();
-    let key = row["id"].as_str().unwrap().strip_prefix("check-").unwrap();
+    let key = row["id"].as_str().unwrap().strip_prefix("file-").unwrap();
     let id = format!("file-{key}");
     host.send("click", json!({"page":"svn","id":id}));
     loop {
@@ -443,13 +438,13 @@ fn missing_files_require_confirmation_even_for_group_toggles() {
     std::fs::remove_file(repo.wc.join("other.txt")).unwrap();
     let mut host = Host::start(&repo);
     let nodes = host.render();
-    let id = node(&nodes, "files").unwrap()["children"][0]["children"][0]["id"]
+    let id = node(&nodes, "files").unwrap()["children"][0]["children"][1]["id"]
         .as_str()
         .unwrap();
-    assert!(node(&host.change(id, json!(true)), "confirm").is_some());
+    assert!(node(&host.change(id, json!(0)), "confirm").is_some());
     host.click("cancel");
     assert!(repo.svn(&["status"]).contains("!       other.txt"));
-    host.change(id, json!(true));
+    host.change(id, json!(0));
     host.click("confirm");
     let status = repo.svn(&["status"]);
     assert!(status.contains("winc-staged") && status.contains("D       other.txt"));
@@ -506,11 +501,11 @@ fn rejected_stage_rereads_the_working_copy() {
     repo.write("other.txt", "working");
     let mut host = Host::start(&repo);
     let view = host.render();
-    let id = node(&view, "files").unwrap()["children"][0]["children"][0]["id"]
+    let id = node(&view, "files").unwrap()["children"][0]["children"][1]["id"]
         .as_str()
         .unwrap();
     repo.svn(&["changelist", "different group", "other.txt"]);
-    let view = host.change(id, json!(true));
+    let view = host.change(id, json!(0));
     assert!(view.to_string().contains("different group"));
     assert!(view.to_string().contains("\"tone\":\"error\""));
 }
@@ -540,7 +535,7 @@ while test ! -e "$4.close" && test "$i" -lt 120; do /bin/sleep 0.1; i=$((i+1)); 
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     let mut host = Host::start(&repo);
     let view = host.render();
-    let row = &node(&view, "files").unwrap()["children"][1]["children"][1];
+    let row = &node(&view, "files").unwrap()["children"][1]["children"][0];
     host.click(row["id"].as_str().unwrap());
     let start = Instant::now();
     let read = repo.wc.join("other.txt.base");
@@ -1214,7 +1209,7 @@ fn ssh_reuses_tabs_diff_history_and_selected_commit() {
         .unwrap()["id"]
         .as_str()
         .unwrap();
-    let id = check.replace("check-", "file-");
+    let id = check.to_string();
     h.send("click", json!({"page":"svn","id":id}));
     let diff = h.ssh(&repo, "winc/showDiff");
     assert_eq!(
@@ -1227,8 +1222,17 @@ fn ssh_reuses_tabs_diff_history_and_selected_commit() {
             .unwrap()
             .contains("一")
     );
-    h.send("change", json!({"page":"svn","id":check,"value":true}));
-    assert_eq!(node(&h.ssh_page(&repo), check).unwrap()["value"], true);
+    let menu = check.replace("file-", "menu-");
+    h.send(
+        "change",
+        json!({"page":"svn","id":menu,"value":option(&files,&menu,"Stage")}),
+    );
+    assert!(
+        node(&h.ssh_page(&repo), &menu)
+            .unwrap()
+            .to_string()
+            .contains("Unstage")
+    );
     h.send(
         "input",
         json!({"page":"svn","id":"message","value":"ssh commit"}),
@@ -1280,10 +1284,7 @@ fn ssh_gbk_decodes_only_base_and_keeps_remote_editor() {
         .unwrap()["id"]
         .as_str()
         .unwrap();
-    h.send(
-        "click",
-        json!({"page":"svn","id":check.replace("check-","file-")}),
-    );
+    h.send("click", json!({"page":"svn","id":check.to_string()}));
     let diff = h.ssh(&repo, "winc/showDiff");
     assert_eq!(diff["params"]["left"]["text"], "中文\n");
     assert_eq!(
@@ -1377,4 +1378,72 @@ fn ssh_disconnect_cancels_review_and_discards_old_responses() {
     h.next_render();
     assert!(h.render().to_string().contains("other.txt"));
     assert!(repo.svn(&["status"]).contains("other.txt"));
+}
+
+fn file_id(nodes: &Value, path: &str) -> String {
+    node(nodes, "files").unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|n| n["children"].as_array().into_iter().flatten())
+        .find(|n| n["tooltip"] == path)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn option(nodes: &Value, id: &str, label: &str) -> Value {
+    json!(
+        node(nodes, id).unwrap()["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|v| v == label)
+            .unwrap()
+    )
+}
+
+#[test]
+fn ssh_save_merges_paths_and_reset_requires_review() {
+    let repo = Repo::new();
+    repo.write(FILE, "first");
+    let mut h = Host::start(&repo);
+    h.switch_to_ssh(&repo);
+    repo.write("other.txt", "second");
+    repo.write("new.txt", "keep until scan");
+    let save = json!({"remote":{"host":"test","path":"/work dir/other.txt"}});
+    h.send("documentSaved", save.clone());
+    let view = h.ssh_page(&repo);
+    assert!(view.to_string().contains(FILE));
+    assert!(!view.to_string().contains("new.txt"));
+    assert!(view.to_string().contains("\"reveal\":\"hover\""));
+    let reset = file_id(&view, "other.txt").replace("file-", "reset-");
+    assert!(node(&h.click(&reset), "confirm").is_some());
+    h.click("cancel");
+    assert_eq!(
+        std::fs::read_to_string(repo.wc.join("other.txt")).unwrap(),
+        "second"
+    );
+    repo.svn(&["revert", "other.txt"]);
+    h.send("documentSaved", save);
+    let view = h.ssh_page(&repo);
+    assert!(!view.to_string().contains("other.txt"));
+    assert!(view.to_string().contains(FILE));
+    h.send("click", json!({"page":"svn","id":"refresh"}));
+    assert!(h.ssh_page(&repo).to_string().contains("new.txt"));
+}
+
+#[test]
+fn change_list_scrolls_without_checkboxes_or_pages() {
+    let repo = Repo::new();
+    for n in 0..700 {
+        repo.write(&format!("file{n:03}.txt"), "new");
+    }
+    let mut h = Host::start(&repo);
+    let view = h.render();
+    let list = node(&view, "files").unwrap().to_string();
+    assert!(list.contains("file000.txt") && list.contains("file699.txt"));
+    assert!(!list.contains("checkbox"));
+    assert!(node(&view, "next-files").is_none());
 }

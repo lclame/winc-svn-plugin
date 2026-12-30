@@ -4,17 +4,17 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-#[derive(Default, Deserialize)]
+#[derive(Default, PartialEq, Deserialize)]
 struct Changes {
     location: String,
     groups: Vec<Group>,
 }
-#[derive(Deserialize)]
+#[derive(PartialEq, Deserialize)]
 struct Group {
     title: String,
     files: Vec<File>,
 }
-#[derive(Deserialize)]
+#[derive(PartialEq, Deserialize)]
 struct File {
     row: Row,
     checkable: bool,
@@ -42,7 +42,31 @@ impl File {
         } else if self.folder && self.row.1 == "?" {
             items.push(("folder", "panel.folder"))
         }
+        if self.checkable {
+            items.push(if self.checked() {
+                ("unstage", "action.unstage-selected")
+            } else {
+                ("stage", "action.stage-selected")
+            });
+        }
         items
+    }
+
+    fn actions(&self) -> Vec<Value> {
+        let id = key(&self.row.0);
+        let mut actions = Vec::new();
+        if self.file && self.row.1 != "?" {
+            actions.push(icon(
+                &format!("reset-{id}"),
+                "action.revert-selected",
+                "restart",
+            ));
+        }
+        let options: Vec<_> = self.menu().iter().map(|(_, k)| t(k)).collect();
+        if !options.is_empty() {
+            actions.push(menu(&format!("menu-{id}"), options));
+        }
+        actions
     }
     fn node(&self, selected: bool) -> Value {
         let (path, code, _) = &self.row;
@@ -53,8 +77,10 @@ impl File {
             "D" | "!" | "C" => "red",
             _ => "yellow",
         };
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let mark = if self.checked() { "✓ " } else { "" };
         let mut spans =
-            vec![json!({"text":format!("{code}  {path}"),"fg":format!("ansi:{color}")})];
+            vec![json!({"text":format!("{mark}{code}  {name}"),"fg":format!("ansi:{color}")})];
         if let Some((add, del)) = self.counts {
             if add > 0 {
                 spans.push(json!({"text":format!("  +{add}"),"fg":"ansi:green"}))
@@ -63,14 +89,16 @@ impl File {
                 spans.push(json!({"text":format!(" −{del}"),"fg":"ansi:red"}))
             }
         }
+        if let Some(parent) = path.rsplit(['/', '\\']).nth(1) {
+            spans.push(json!({"text": format!("  {parent}"),"muted":true}));
+        }
         let mut row = vec![
-            json!({"type":"checkbox","id":format!("check-{id}"),"tooltip":path,"value":self.checked(),"disabled":!self.checkable}),
-            json!({"type":"box","style":"flush","id":format!("file-{id}"),"click":true,"activate":true,"selected":selected,
-                "children":[{"type":"text","spans":spans}]}),
+            json!({"type":"box","style":"flush","id":format!("file-{id}"),"tooltip":path,"click":true,"activate":true,"selected":selected,
+                "children":[{"type":"text","tooltip":path,"spans":spans}]}),
         ];
-        let options: Vec<_> = self.menu().iter().map(|(_, k)| t(k)).collect();
-        if !options.is_empty() {
-            row.push(menu(&format!("menu-{id}"), options));
+        let actions = self.actions();
+        if !actions.is_empty() {
+            row.push(json!({"type":"box","direction":"row","align":"center","gap":0,"reveal":"hover","children":actions}));
         }
         line(row)
     }
@@ -90,7 +118,6 @@ pub(super) struct Stage {
     selected: String,
     pub(super) message: String,
     pending: Option<(String, Value)>,
-    offset: usize,
     advanced: bool,
     scope: String,
 }
@@ -98,7 +125,6 @@ pub(super) struct Stage {
 impl Stage {
     pub(super) fn clear_files(&mut self) {
         self.data = Changes::default();
-        self.offset = 0;
     }
     fn files(&self) -> impl Iterator<Item = &File> {
         self.data.groups.iter().flat_map(|g| &g.files)
@@ -171,30 +197,54 @@ impl Stage {
         nodes.push(line(header));
 
         let mut rows = Vec::new();
-        let mut pos = 0;
+        // Winc limits a page to 4096 nodes. A native tree has its own item budget.
+        let visible = self
+            .data
+            .groups
+            .iter()
+            .filter(|g| !self.collapsed.contains(&g.title))
+            .map(|g| g.files.len())
+            .sum::<usize>();
+        let compact = visible * 6 + self.data.groups.len() * 4 > 4000;
+        if compact && let Some(f) = self.files().find(|f| f.row.0 == self.selected) {
+            let mut actions = vec![text(&f.row.0)];
+            actions.extend(f.actions());
+            rows.push(line(actions));
+        }
         for group in &self.data.groups {
             let id = key(&group.title);
             let collapsed = self.collapsed.contains(&group.title);
-            let n = if collapsed { 0 } else { group.files.len() };
-            let start = pos;
-            pos += n + 1;
-            if pos <= self.offset || start >= self.offset + BATCH {
+            let arrow = if collapsed { "▸" } else { "▾" };
+            let mut title = vec![
+                json!({"type":"button","id":format!("fold-{id}"),"subtle":true,"text":format!("{arrow}  {}  ({})",group.title,group.files.len())}),
+            ];
+            if group.files.iter().any(|f| f.checkable) {
+                title.push(menu(
+                    &format!("group-{id}"),
+                    vec![t("action.stage-selected"), t("action.unstage-selected")],
+                ));
+            }
+            rows.push(line(title));
+            if collapsed {
                 continue;
             }
-            let mut eligible = group.files.iter().filter(|f| f.checkable).peekable();
-            let disabled = eligible.peek().is_none();
-            let checked = !disabled && eligible.all(File::checked);
-            let arrow = if collapsed { "▸" } else { "▾" };
-            rows.push(line(vec![
-                json!({"type":"checkbox","id":format!("group-{id}"),"value":checked,"disabled":disabled,"tooltip":group.title}),
-                json!({"type":"button","id":format!("fold-{id}"),"subtle":true,"text":format!("{arrow}  {}  ({})",group.title,group.files.len())})
-            ]));
-            if !collapsed {
-                for (i, file) in group.files.iter().enumerate() {
-                    if (self.offset..self.offset + BATCH).contains(&(start + 1 + i)) {
-                        rows.push(file.node(file.row.0 == self.selected))
-                    }
+            if compact {
+                for (i, chunk) in group.files.chunks(5000).enumerate() {
+                    let items: Vec<_> = chunk.iter().map(|f| {
+                        let (path, code, _) = &f.row;
+                        let mark = if f.checked() { "✓ " } else { "" };
+                        let counts = f.counts.map(|(a, d)| format!("  +{a} −{d}")).unwrap_or_default();
+                        json!({"id":format!("file-{}",key(path)),"text":format!("{mark}{code}  {path}{counts}"),"file":path})
+                    }).collect();
+                    rows.push(json!({"type":"tree","id":format!("changes-{id}-{i}"),"scrollX":true,"items":items,"selected":format!("file-{}",key(&self.selected))}));
                 }
+            } else {
+                rows.extend(
+                    group
+                        .files
+                        .iter()
+                        .map(|file| file.node(file.row.0 == self.selected)),
+                );
             }
         }
         if rows.is_empty() {
@@ -205,9 +255,6 @@ impl Stage {
             })))
         }
         nodes.push(json!({"type":"box","id":"files","grow":true,"gap":2,"children":rows}));
-        if pos > BATCH {
-            nodes.push(page_controls("files", self.offset, pos));
-        }
         let total = self.files().count();
         let n = self.files().filter(|f| f.checked()).count();
         let hint = t("panel.placeholder").replace(
@@ -266,17 +313,60 @@ impl Sidebar {
         Ok(())
     }
 
+    pub(super) fn finish_scan(&mut self, r: &Value) -> Result<bool> {
+        ensure!(
+            r["code"] == 0
+                && r["timedOut"] != true
+                && r["stdoutTruncated"] != true
+                && r["stderrTruncated"] != true
+                && r["stderr"].as_str().unwrap_or("").trim().is_empty(),
+            t("remote.failed")
+        );
+        let xml = r["stdout"]
+            .as_str()
+            .filter(|v| !v.contains('\u{fffd}'))
+            .context(t("remote.large"))?;
+        let data = self.backend.as_mut().unwrap().scanned(xml)?;
+        let fresh: Changes = serde_json::from_value(data)?;
+        if self.stage.data == fresh {
+            return Ok(false);
+        }
+        self.stage.data = fresh;
+        self.stage.check_scope();
+        Ok(true)
+    }
+    pub(super) fn saved(&mut self, name: &str) -> Result<()> {
+        let patch: Changes = serde_json::from_value(self.backend.as_mut().unwrap().saved(name)?)?;
+        let groups = &mut self.stage.data.groups;
+        for g in groups.iter_mut() {
+            g.files.retain(|f| f.row.0 != name);
+        }
+        for mut group in patch.groups {
+            if let Some(g) = groups.iter_mut().find(|g| g.title == group.title) {
+                g.files.append(&mut group.files);
+                g.files.sort_by_cached_key(|f| f.row.0.to_lowercase());
+            } else {
+                groups.push(group)
+            }
+        }
+        groups.retain(|g| !g.files.is_empty());
+        groups.sort_by_cached_key(|g| (g.files[0].row.1 == "?", g.files[0].row.0.to_lowercase()));
+        self.stage.check_scope();
+        Ok(())
+    }
+
     pub(super) fn refresh(&mut self, force: bool) -> Result<()> {
+        self.next_scan();
         let data = self
             .request(json!({"op":"refresh","force":force}))
             .inspect_err(|_| {
                 self.stage.data = Changes::default();
-                self.stage.offset = 0;
             })?;
         self.stage.replace(data)
     }
 
     fn write_changes(&mut self, request: Value) -> Result<Value> {
+        self.next_scan();
         self.request(request).inspect_err(|_| {
             // SVN may have finished add/delete before the changelist update failed.
             let _ = self.refresh(true);
@@ -285,6 +375,14 @@ impl Sidebar {
 
     pub(super) fn stage_event(&mut self, method: &str, p: &Value) -> Result<bool> {
         let id = p["id"].as_str().unwrap_or_default();
+        let id = if id.starts_with("changes-") && matches!(method, "winc/click" | "winc/activate") {
+            let Some(item) = p["item"].as_str().filter(|v| v.starts_with("file-")) else {
+                return Ok(false);
+            };
+            item
+        } else {
+            id
+        };
         let value = &p["value"];
         if self.stage.confirming() {
             if method == "winc/click" && id == "confirm" {
@@ -341,10 +439,6 @@ impl Sidebar {
                 self.loading()?;
                 self.refresh(true)?;
             }
-            ("winc/click", "prev-files") => {
-                self.stage.offset = self.stage.offset.saturating_sub(BATCH)
-            }
-            ("winc/click", "next-files") => self.stage.offset += BATCH,
             ("winc/click", "commit") | ("winc/submit", "message") => {
                 let paths = self.request(
                     json!({"op":"prepare","scope":self.stage.scope(),"message":self.stage.message}),
@@ -362,34 +456,31 @@ impl Sidebar {
                 ensure!(body.chars().count() <= 100_000, t("sidebar.tooLarge"));
                 self.stage.pending = Some((body, json!({"op":"commit"})));
             }
-            ("winc/change", "bulk") => {
-                match value.as_u64() {
-                    Some(0 | 1) => {
-                        let on = value == 0;
-                        let rows = selection(
-                            self.stage.files().filter(|f| !on || svn::tracked(&f.row.1)),
-                            on,
-                        );
-                        self.apply_selection(rows, on)?;
-                    }
-                    Some(2) => {
-                        self.stage.collapsed = self
-                            .stage
-                            .data
-                            .groups
-                            .iter()
-                            .map(|g| g.title.clone())
-                            .collect()
-                    }
-                    Some(3) => self.stage.collapsed.clear(),
-                    Some(4) => {
-                        self.stage.advanced = !self.stage.advanced;
-                        self.stage.scope.clear();
-                    }
-                    _ => return Ok(false),
+            ("winc/change", "bulk") => match value.as_u64() {
+                Some(0 | 1) => {
+                    let on = value == 0;
+                    let rows = selection(
+                        self.stage.files().filter(|f| !on || svn::tracked(&f.row.1)),
+                        on,
+                    );
+                    self.apply_selection(rows, on)?;
                 }
-                self.stage.offset = 0;
-            }
+                Some(2) => {
+                    self.stage.collapsed = self
+                        .stage
+                        .data
+                        .groups
+                        .iter()
+                        .map(|g| g.title.clone())
+                        .collect()
+                }
+                Some(3) => self.stage.collapsed.clear(),
+                Some(4) => {
+                    self.stage.advanced = !self.stage.advanced;
+                    self.stage.scope.clear();
+                }
+                _ => return Ok(false),
+            },
             _ => {
                 let Some((op, k)) = id.split_once('-') else {
                     return Ok(false);
@@ -406,9 +497,12 @@ impl Sidebar {
                         if !self.stage.collapsed.remove(&group.title) {
                             self.stage.collapsed.insert(group.title.clone());
                         }
-                        self.stage.offset = 0;
                     } else if op == "group" && method == "winc/change" {
-                        let on = value.as_bool().context("Invalid checkbox")?;
+                        let on = match value.as_u64() {
+                            Some(0) => true,
+                            Some(1) => false,
+                            _ => return Ok(false),
+                        };
                         self.apply_selection(selection(group.files.iter(), on), on)?;
                     }
                 } else {
@@ -417,21 +511,21 @@ impl Sidebar {
                         .files()
                         .find(|f| key(&f.row.0) == k)
                         .context(t("panel.stale"))?;
-                    if op == "check" && method == "winc/change" {
-                        let on = value.as_bool().context("Invalid checkbox")?;
-                        self.apply_selection(selection(std::iter::once(file), on), on)?;
+                    let action = match (method, op) {
+                        ("winc/click", "reset") if file.file && file.row.1 != "?" => "revert",
+                        ("winc/click", "file") if file.file => "select",
+                        ("winc/activate", "file") if file.file => "open",
+                        ("winc/click", "file") if file.folder && file.row.1 == "?" => "folder",
+                        ("winc/change", "menu") => {
+                            let index = value.as_u64().context("Invalid menu")? as usize;
+                            file.menu().get(index).context(t("panel.stale"))?.0
+                        }
+                        _ => return Ok(false),
+                    };
+                    let row = file.row.clone();
+                    if matches!(action, "stage" | "unstage") {
+                        self.apply_selection(vec![row], action == "stage")?;
                     } else {
-                        let action = match (method, op) {
-                            ("winc/click", "file") if file.file => "select",
-                            ("winc/activate", "file") if file.file => "open",
-                            ("winc/click", "file") if file.folder && file.row.1 == "?" => "folder",
-                            ("winc/change", "menu") => {
-                                let index = value.as_u64().context("Invalid menu")? as usize;
-                                file.menu().get(index).context(t("panel.stale"))?.0
-                            }
-                            _ => return Ok(false),
-                        };
-                        let row = file.row.clone();
                         self.file_action(action, row)?;
                     }
                 }
@@ -573,6 +667,10 @@ fn selection<'a>(files: impl Iterator<Item = &'a File>, on: bool) -> Vec<Row> {
 impl Stage {
     fn replace(&mut self, data: Value) -> Result<()> {
         self.data = serde_json::from_value(data)?;
+        self.check_scope();
+        Ok(())
+    }
+    fn check_scope(&mut self) {
         if !self.scope.is_empty()
             && !self
                 .scopes()
@@ -582,19 +680,5 @@ impl Stage {
         {
             self.scope.clear();
         }
-        let n = self
-            .data
-            .groups
-            .iter()
-            .map(|g| {
-                1 + if self.collapsed.contains(&g.title) {
-                    0
-                } else {
-                    g.files.len()
-                }
-            })
-            .sum::<usize>();
-        self.offset = self.offset.min(n.saturating_sub(1) / BATCH * BATCH);
-        Ok(())
     }
 }
