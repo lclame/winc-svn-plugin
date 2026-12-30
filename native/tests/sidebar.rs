@@ -1353,27 +1353,23 @@ fn ssh_disconnect_cancels_review_and_discards_old_responses() {
 }
 
 fn select_file(host: &mut Host, nodes: &Value, path: &str) -> String {
-    for tree in node(nodes, "files").unwrap()["children"]
+    let item = node(nodes, "files").unwrap()["children"]
         .as_array()
         .unwrap()
-    {
-        let tree = if tree["type"] == "tree" {
-            tree
-        } else {
-            &tree["children"][0]
-        };
-        if let Some(item) = tree["items"].as_array().into_iter().flatten().find(|item| {
-            let tip = item["tooltip"].as_str().unwrap_or_default();
+        .iter()
+        .flat_map(|r| {
+            r["children"][0]["hotspots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .find(|hit| {
+            let tip = hit["tooltip"].as_str().unwrap_or_default();
             tip == path || tip.strip_prefix(path).is_some_and(|v| v.starts_with("  +"))
-        }) {
-            host.send(
-                "click",
-                json!({"page":"svn","id":tree["id"],"item":item["id"]}),
-            );
-            return item["id"].as_str().unwrap().to_string();
-        }
-    }
-    panic!("missing tree item: {path}");
+        })
+        .unwrap_or_else(|| panic!("missing file: {path}"));
+    host.send("click", json!({"page":"svn","id":item["id"]}));
+    item["id"].as_str().unwrap().to_string()
 }
 
 impl Host {
@@ -1475,7 +1471,9 @@ fn change_list_scrolls_without_checkboxes_or_pages() {
     }
     let large = h.click("refresh");
     let list = node(&large, "files").unwrap().to_string();
-    assert!(list.contains("? file000.txt") && list.contains("? file1399.txt"));
+    assert!(
+        list.contains("file000.txt") && list.contains("file1399.txt") && list.contains(">?</text>")
+    );
     let file = select_file(&mut h, &large, "file1399.txt");
     let selected = h.render();
     assert_eq!(
@@ -1487,7 +1485,7 @@ fn change_list_scrolls_without_checkboxes_or_pages() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["children"][0]["id"] == file)
+        .find(|row| row["children"][0]["hotspots"][0]["id"] == file)
         .unwrap();
     assert!(active.get("maxHeight").is_none());
     assert_eq!(active["children"][1]["height"], 24);
@@ -1515,7 +1513,7 @@ fn compact_changes_show_paths_and_trailing_status() {
     assert_eq!(node(&nodes, "message").unwrap()["minLines"], 1);
     let rows = node(&nodes, "files").unwrap().to_string();
     for parent in ["lib", "src"] {
-        assert!(rows.contains(&format!("\"detail\":\"{parent}\"")));
+        assert!(rows.contains(&format!(">{parent}</tspan>")));
     }
     let file = select_file(&mut h, &nodes, "other.txt");
     let selected = h.render();
@@ -1527,18 +1525,29 @@ fn compact_changes_show_paths_and_trailing_status() {
 }
 
 #[test]
-fn selected_actions_keep_native_status_at_every_width() {
+fn selected_actions_keep_flush_icons_and_status_at_every_width() {
     fn check_row_heights(view: &Value) {
         let rows = node(view, "files").unwrap()["children"].as_array().unwrap();
         let mut files = 0;
-        for row in rows.iter().filter(|r| r["children"][0]["type"] == "tree") {
+        for row in rows.iter().filter(|r| r["children"][0]["type"] == "svg") {
             assert!(row.get("maxHeight").is_none());
-            for part in row["children"].as_array().unwrap().iter().skip(1) {
+            let head = &row["children"][0];
+            let hits = head["hotspots"].as_array().unwrap();
+            let svg = head["source"].as_str().unwrap();
+            roxmltree::Document::parse(svg).unwrap();
+            for (i, hit) in hits.iter().enumerate() {
+                assert_eq!(hit["x"], 0);
+                assert_eq!(hit["y"], i * 24);
+                assert_eq!(hit["h"], 24);
+                assert!(svg.contains(&format!("translate(0 {})", i * 24)));
+            }
+            assert_eq!(svg.matches("<text x=\"19\"").count(), hits.len());
+            for part in row["children"].as_array().unwrap() {
                 assert_eq!(part["type"], "svg");
-                assert_eq!(part["height"], 24);
+                assert_eq!(part["height"], 24 * hits.len());
                 assert!(part["source"].as_str().unwrap().contains("currentColor"));
             }
-            files += 1;
+            files += hits.len();
         }
         assert_eq!(files, 2);
     }
@@ -1563,20 +1572,23 @@ fn selected_actions_keep_native_status_at_every_width() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|n| n["children"][0]["id"] == id)
+            .find(|n| n["children"][0]["hotspots"][0]["id"] == id)
             .unwrap();
         let parts = row["children"].as_array().unwrap();
-        assert_eq!(parts[0]["type"], "tree");
+        assert_eq!(parts[0]["type"], "svg");
         assert_eq!(parts[1]["hotspots"][0]["id"], id.replace("file-", "reset-"));
         assert_eq!(parts[2]["hotspots"][0]["id"], menu);
-        assert!(parts[0]["items"][0].get("mark").is_none());
+        assert_eq!(
+            parts
+                .iter()
+                .map(|p| p["width"].as_u64().unwrap())
+                .sum::<u64>(),
+            width
+        );
         assert_eq!(parts.len(), 4);
         assert!(parts[3].get("hotspots").is_none());
         assert_eq!(parts[3]["alt"], "M");
-        assert_eq!(
-            &parts[3],
-            node(&nodes, &id.replace("file-", "status-")).unwrap()
-        );
+        assert!(parts[3]["source"].as_str().unwrap().contains(">M</text>"));
         assert_eq!(view.to_string().matches(&menu).count(), 1);
         assert!(!view.to_string().contains("reveal"));
         assert!(list.to_string().contains(FILE));
