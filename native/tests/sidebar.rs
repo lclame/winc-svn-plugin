@@ -1515,11 +1515,21 @@ fn compact_changes_show_paths_and_trailing_status() {
 
 #[test]
 fn selected_actions_keep_native_status_at_every_width() {
+    fn check_row_heights(view: &Value) {
+        let rows = node(view, "files").unwrap()["children"].as_array().unwrap();
+        let mut files = 0;
+        for row in rows.iter().filter(|r| r["children"][0]["type"] == "tree") {
+            assert_eq!(row["maxHeight"], 24);
+            files += 1;
+        }
+        assert_eq!(files, 2);
+    }
     let repo = Repo::new();
     repo.write("other.txt", "change");
     repo.write(FILE, "second");
     let mut h = Host::start(&repo);
     let nodes = h.render();
+    check_row_heights(&nodes);
     let initial = node(&nodes, "files").unwrap().to_string();
     assert!(!initial.contains("reset-") && !initial.contains("menu-"));
     assert!(!initial.contains("\"mark\""));
@@ -1529,6 +1539,7 @@ fn selected_actions_keep_native_status_at_every_width() {
     for width in [320, 240, 680] {
         h.send("pageResized", json!({"page":"svn","width":width}));
         view = h.render();
+        check_row_heights(&view);
         let list = node(&view, "files").unwrap();
         let row = list["children"]
             .as_array()
@@ -1557,6 +1568,7 @@ fn selected_actions_keep_native_status_at_every_width() {
     }
     let other = select_file(&mut h, &view, FILE);
     let switched = h.render();
+    check_row_heights(&switched);
     assert!(node(&switched, &menu).is_none());
     assert!(node(&switched, &other.replace("file-", "menu-")).is_some());
 }

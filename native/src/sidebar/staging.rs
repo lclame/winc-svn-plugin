@@ -107,11 +107,11 @@ impl File {
                 }
             }
         }
-        // Winc 0.4 measures a subtle button at 28px, just like Reset and
-        // More. A disabled label has no fill, stroke, or hover decoration.
+        // Match Winc's 24px native tree stride even when 28px controls are
+        // present. Keep the status non-interactive so it has no hover fill.
         row.push(json!({"type":"button","subtle":true,"disabled":true,
             "id":format!("status-{}",key(&self.row.0)),"text":self.status()}));
-        json!({"type":"box","direction":"row","gap":0,"children":row})
+        json!({"type":"box","direction":"row","gap":0,"maxHeight":24,"children":row})
     }
 }
 
@@ -138,11 +138,7 @@ impl Group {
         };
         if let Some(index) = self.files.iter().position(|f| f.row.0 == selected) {
             append(rows, "before", &self.files[..index]);
-            // Batched native trees have 24px items. Match their stride even
-            // when the active item is split out for inline controls.
-            let mut active = self.files[index].row(true, width);
-            active["maxHeight"] = json!(24);
-            rows.push(active);
+            rows.push(self.files[index].row(true, width));
             append(rows, "after", &self.files[index + 1..]);
         } else {
             append(rows, "before", &self.files);
