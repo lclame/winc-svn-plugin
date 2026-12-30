@@ -1,6 +1,6 @@
 //! One Winc main process per editor window. Only this loop mutates the working copy.
 mod history;
-mod remote;
+pub(crate) mod remote;
 mod splitter;
 mod staging;
 mod workspace;
@@ -58,13 +58,40 @@ fn frame(body: String) -> Result<()> {
 
 pub fn run() -> Result<()> {
     use std::sync::mpsc::{self, RecvTimeoutError};
-    let (tx, rx) = mpsc::sync_channel(64);
+    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
+        let mut epoch = 0;
+        let mut host = Value::Null;
         let mut cancel = Arc::new(AtomicBool::new(false));
         loop {
             let msg = read(&mut input);
             let done = !matches!(msg, Ok(Some(_)));
+            if let Ok(Some(m)) = &msg {
+                if remote::route(m) {
+                    continue;
+                }
+                let p = &m["params"];
+                match m["method"].as_str() {
+                    Some("winc/initialize") => {
+                        host = p["workspace"]["remote"]["host"].clone();
+                        epoch = remote::invalidate();
+                    }
+                    Some("winc/workspaceChanged") => {
+                        host = p["remote"]["host"].clone();
+                        epoch = remote::invalidate();
+                    }
+                    Some("winc/connectionChanged") if host == p["host"] && p["state"] == "lost" => {
+                        epoch = remote::invalidate();
+                    }
+                    Some("winc/exit") => {
+                        remote::invalidate();
+                    }
+                    _ => {}
+                }
+            } else {
+                remote::invalidate();
+            }
             // Windows may need to scan many log pages for a Unicode search.
             // Superseding requests must interrupt that scan even while the worker is busy.
             let superseded = matches!(&msg, Ok(Some(m)) if match m["method"].as_str(){
@@ -77,7 +104,9 @@ pub fn run() -> Result<()> {
                 cancel.store(true, Ordering::Relaxed);
                 cancel = Arc::new(AtomicBool::new(false));
             }
-            if tx.send((msg, cancel.clone())).is_err() || done {
+            // Keep reading RPC replies while the sidebar processes queued UI events.
+            if tx.send((msg, cancel.clone(), epoch)).is_err() || done {
+                remote::invalidate();
                 break;
             }
         }
@@ -114,21 +143,10 @@ pub fn run() -> Result<()> {
         } else {
             rx.recv()?
         };
-        let (message, cancel) = message;
+        let (message, cancel, epoch) = message;
+        page.epoch = epoch;
         page.cancel = cancel;
         let Some(msg) = message? else { break };
-        if msg["method"].is_null()
-            && let Some(remote) = &mut page.remote
-            && remote.accepts(&msg)
-        {
-            if let Err(e) = remote.finish(&msg) {
-                page.error = e.to_string();
-            }
-            if page.open {
-                render(page.nodes())?;
-            }
-            continue;
-        }
         if let Some(err) = msg["error"]["message"].as_str() {
             send("winc/notify", json!({"message":err,"level":"error"}))?;
             continue;
@@ -165,6 +183,7 @@ struct Sidebar {
     capped_width: bool,
     splitter: splitter::Splitter,
     cancel: Arc<AtomicBool>,
+    epoch: u64,
     remote: Option<remote::Remote>,
     workspace: workspace::Workspace,
     root: PathBuf,
@@ -184,6 +203,7 @@ struct Sidebar {
 impl Sidebar {
     fn workspace(&mut self, place: &Value) {
         *self = Self {
+            epoch: self.epoch,
             open: self.open,
             capped_width: self.capped_width,
             splitter: std::mem::take(&mut self.splitter),
@@ -191,7 +211,11 @@ impl Sidebar {
             limit: self.limit,
             ..Self::default()
         };
-        self.remote = remote::Remote::new(&place["remote"]);
+        self.remote = remote::Remote::new(&place["remote"], self.epoch);
+        if let Some(r) = &self.remote {
+            self.root = PathBuf::from(&r.root);
+            self.backend = Some(Backend::new(self.svn(), ".".into(), self.limit));
+        }
         if place["remote"].is_null()
             && let Some(path) = place["path"].as_str()
         {
@@ -199,6 +223,15 @@ impl Sidebar {
         }
     }
 
+    fn svn(&self) -> Svn {
+        Svn::workspace(self.root.clone(), self.remote.clone())
+    }
+    fn editor_path(&self, p: &Value) -> Option<String> {
+        match &self.remote {
+            Some(r) => r.editor_path(p),
+            None => p["path"].as_str().map(String::from),
+        }
+    }
     fn request(&mut self, req: Value) -> Result<Value> {
         self.backend
             .as_mut()
@@ -221,6 +254,7 @@ impl Sidebar {
                 self.refresh(false)?;
             }
             1 | 2 => {
+                let svn = self.svn();
                 let h = &mut self.logs[tab - 1];
                 let target = if tab == 1 {
                     Some(".".to_owned())
@@ -234,7 +268,7 @@ impl Sidebar {
                     })
                 };
                 let Some(target) = target else { return Ok(()) };
-                let target = Svn::new(self.root.clone())
+                let target = svn
                     .local_path(&target)
                     .inspect_err(|_| *h = history::History::default())?;
                 if tab == 2 && target == "." {
@@ -259,14 +293,6 @@ impl Sidebar {
     }
 
     fn event(&mut self, method: &str, p: &Value) -> Result<bool> {
-        if self.remote.is_some()
-            && !matches!(
-                method,
-                "winc/initialize" | "winc/workspaceChanged" | "winc/settingsChanged"
-            )
-        {
-            return self.remote_event(method, p);
-        }
         match method {
             "winc/initialize" | "winc/settingsChanged" => {
                 let s = &p["settings"];
@@ -277,8 +303,27 @@ impl Sidebar {
                 }
             }
             "winc/workspaceChanged" => self.workspace(p),
+            "winc/connectionChanged" if self.remote.is_some() => {
+                let r = self.remote.as_mut().unwrap();
+                if p["host"] != r.host {
+                    return Ok(false);
+                }
+                r.epoch = self.epoch;
+                let lost = p["state"] != "connected";
+                self.stage.cancel();
+                self.info = Value::Null;
+                self.preview = None;
+                self.logs = Default::default();
+                self.backend = Some(Backend::new(self.svn(), ".".into(), self.limit));
+                if lost {
+                    self.error = t("remote.failed").into();
+                    self.stage.clear_files();
+                } else if self.open {
+                    self.show(self.tab, None)?
+                }
+            }
             "winc/activeEditorChanged" => {
-                self.active = p["path"].as_str().map(String::from);
+                self.active = self.editor_path(p);
                 return Ok(false);
             }
             "winc/pageOpened" | "winc/pageResized" if p["page"] == "svn" => {
@@ -313,7 +358,7 @@ impl Sidebar {
                 if tab == 0 {
                     self.stage.reset_scope(action == "scope");
                 }
-                let path = p["context"]["path"].as_str().map(String::from);
+                let path = self.editor_path(&p["context"]);
                 if !self.open {
                     self.tab = tab;
                     if tab == 2 {
@@ -327,7 +372,12 @@ impl Sidebar {
             "winc/change" if self.open && p["page"] == "svn" && p["id"] == "working-copy" => {
                 self.choose_root(&p["value"])?;
             }
-            "winc/filesChanged" if self.open && self.workspace.needs_scan(p) && self.discover() => {
+            "winc/filesChanged"
+                if self.remote.is_none()
+                    && self.open
+                    && self.workspace.needs_scan(p)
+                    && self.discover() =>
+            {
                 self.show(self.tab, None)?;
             }
             "winc/documentSaved" | "winc/filesChanged"
@@ -374,16 +424,13 @@ impl Sidebar {
             }
             _ => return Ok(false),
         }
-        if self.remote.is_some() {
-            return self.remote_event(method, p);
-        }
         if self.open
             && matches!(
                 method,
                 "winc/pageOpened" | "winc/workspaceChanged" | "winc/settingsChanged"
             )
         {
-            if method != "winc/settingsChanged" {
+            if self.remote.is_none() && method != "winc/settingsChanged" {
                 self.discover();
                 let patterns = if self.workspace.folder.is_absolute() {
                     json!(["**/*"])
@@ -431,14 +478,13 @@ impl Sidebar {
     }
 
     fn nodes(&self) -> Vec<Value> {
-        if let Some(remote) = &self.remote {
-            return remote.nodes(&self.error);
-        }
         let mut nodes = Vec::new();
         if self.backend.is_some() {
             nodes.push(self.tabs(false));
         }
-        self.root_picker(&mut nodes);
+        if self.remote.is_none() {
+            self.root_picker(&mut nodes);
+        }
         if self.backend.is_none() {
             return nodes;
         }
@@ -468,7 +514,7 @@ impl Sidebar {
                     nodes.push(line(actions));
                 }
             }
-            _ => self.stage.nodes(&mut nodes),
+            _ => self.stage.nodes(&mut nodes, self.remote.is_some()),
         }
         nodes
     }

@@ -93,7 +93,14 @@ impl Svn {
                     }
                 };
                 rows.push((
-                    normalized(entry.attribute("path").context("Missing entry path")?),
+                    {
+                        let name = entry.attribute("path").context("Missing entry path")?;
+                        if let Some(remote) = &self.remote {
+                            remote.relative(name)?
+                        } else {
+                            normalized(name)
+                        }
+                    },
                     code.into(),
                     listing.into(),
                 ));
@@ -164,11 +171,18 @@ impl Svn {
     pub(super) fn add_folder(&self, row: &Row) -> Result<()> {
         let name = self.local_path(&row.0)?;
         let path = self.root.join(&name);
+        let directory = if let Some(r) = &self.remote {
+            r.metadata(std::iter::once(name.as_str()))?
+                .get(&name)
+                .is_some_and(|v| v.0 == 0x4000)
+                && self.item("wc-root", &name).is_err_and(|e| {
+                    e.to_string().contains("W155010") || e.to_string().contains("E155010")
+                })
+        } else {
+            path.is_dir() && !path.join(".svn").exists()
+        };
         ensure!(
-            row.1 == "?"
-                && path.is_dir()
-                && !path.join(".svn").exists()
-                && self.change(&name)?.as_ref() == Some(row),
+            row.1 == "?" && directory && self.change(&name)?.as_ref() == Some(row),
             t("panel.stale")
         );
         self.run(&["add", "--depth", "empty", "--", &peg(&name)])?;
@@ -185,6 +199,9 @@ impl Svn {
         if checked {
             self.stage(rows)?;
         } else {
+            if let Some(r) = &self.remote {
+                r.validate_targets(rows.iter().map(|(p, c, _)| (p.as_str(), c.as_str())))?;
+            }
             let names = rows
                 .iter()
                 .map(|r| self.local_path(&r.0))
@@ -198,20 +215,42 @@ impl Svn {
         let mut names = Vec::new();
         let mut add = Vec::new();
         let mut missing = Vec::new();
+        let remote_meta = self
+            .remote
+            .as_ref()
+            .map(|r| {
+                r.metadata(
+                    rows.iter()
+                        .filter(|row| !matches!(row.1.as_str(), "!" | "D"))
+                        .map(|row| row.0.as_str()),
+                )
+            })
+            .transpose()?;
         for (name, code, group) in rows {
             let name = self.local_path(name)?;
             let path = self.root.join(&name);
-            ensure!(!path.is_dir(), t("script.stageFilesOnly"));
+            if let Some(meta) = &remote_meta {
+                ensure!(
+                    matches!(code.as_str(), "!" | "D")
+                        || meta.get(&name).is_some_and(|m| m.0 == 0x8000),
+                    t("script.stageFilesOnly")
+                );
+            } else {
+                ensure!(!path.is_dir(), t("script.stageFilesOnly"));
+            }
             ensure!(
                 group.is_empty() || group == STAGED,
                 t("script.alreadyGrouped")
             );
             match code.as_str() {
-                "?" if path.is_file() => add.push(name.clone()),
+                "?" if remote_meta.is_some() || path.is_file() => add.push(name.clone()),
                 "!" | "D" => {
                     self.require_file(&name)?;
                     if code == "!" {
-                        ensure!(!path.try_exists()?, t("panel.stale"));
+                        ensure!(
+                            self.remote.is_some() || !path.try_exists()?,
+                            t("panel.stale")
+                        );
                         missing.push(name.clone());
                     }
                 }
@@ -222,7 +261,14 @@ impl Svn {
         }
         self.apply(&["add"], &add)?;
         for name in missing {
-            ensure!(!self.root.join(&name).try_exists()?, t("panel.stale"));
+            if self.remote.is_some() {
+                ensure!(
+                    self.change(&name)?.is_some_and(|row| row.1 == "!"),
+                    t("panel.stale")
+                );
+            } else {
+                ensure!(!self.root.join(&name).try_exists()?, t("panel.stale"));
+            }
             self.run(&["delete", "--keep-local", "--", &peg(&name)])?;
         }
         self.apply(&["changelist", STAGED], &names)
@@ -264,7 +310,11 @@ impl Svn {
                 .skip(1)
                 .filter(|p| added.contains(p))
             {
-                chosen.insert((parent.to_string_lossy().into_owned(), "A".into()));
+                let mut p = parent.to_string_lossy().into_owned();
+                if self.remote.is_some() {
+                    p = p.replace('\\', "/")
+                }
+                chosen.insert((p, "A".into()));
             }
         }
         ensure!(!chosen.is_empty(), t("script.nothingToCommit"));
@@ -274,6 +324,9 @@ impl Svn {
     pub(super) fn commit(&self, scope: Scope, message: &str) -> Result<Vec<u8>> {
         ensure!(!message.trim().is_empty(), t("message.empty"));
         ensure!(!scope.is_empty(), t("script.nothingToCommit"));
+        if let Some(r) = &self.remote {
+            r.validate_targets(scope.iter().map(|(p, c)| (p.as_str(), c.as_str())))?;
+        }
         let targets = scope
             .iter()
             .map(|(name, _)| self.local_path(name).map(|n| peg(&n)))
@@ -287,7 +340,7 @@ impl Svn {
             "--file",
             "-",
         ];
-        if targets.iter().map(|p| p.len() + 3).sum::<usize>() <= 10_000 {
+        if self.remote.is_some() || targets.iter().map(|p| p.len() + 3).sum::<usize>() <= 10_000 {
             args.push("--");
             args.extend(targets.iter().map(String::as_str));
             return self.run_in(&self.root, &args, Some(message));
@@ -317,7 +370,8 @@ impl Svn {
         let mut regular = Vec::new();
         for name in names {
             // Positional paths in Windows SVN can lose a space or period before @.
-            if cfg!(windows)
+            if self.remote.is_none()
+                && cfg!(windows)
                 && name
                     .rsplit_once('@')
                     .is_some_and(|(p, _)| p.ends_with([' ', '.']))

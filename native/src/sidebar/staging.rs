@@ -96,6 +96,10 @@ pub(super) struct Stage {
 }
 
 impl Stage {
+    pub(super) fn clear_files(&mut self) {
+        self.data = Changes::default();
+        self.offset = 0;
+    }
     fn files(&self) -> impl Iterator<Item = &File> {
         self.data.groups.iter().flat_map(|g| &g.files)
     }
@@ -138,7 +142,7 @@ impl Stage {
             &self.scope
         }
     }
-    pub(super) fn nodes(&self, nodes: &mut Vec<Value>) {
+    pub(super) fn nodes(&self, nodes: &mut Vec<Value>, remote: bool) {
         if let Some((body, _)) = &self.pending {
             nodes.push(json!({"type":"box","id":"review","grow":true,"children":[text(body)]}));
             nodes.push(line(vec![
@@ -147,7 +151,7 @@ impl Stage {
             ]));
             return;
         }
-        nodes.push(line(vec![
+        let mut header = vec![
             json!({"type":"text","spans":[{"text":self.data.location,"bold":true}]}),
             icon("refresh", "panel.refresh", "refresh"),
             menu(
@@ -160,7 +164,11 @@ impl Stage {
                     t("input.scope"),
                 ],
             ),
-        ]));
+        ];
+        if remote {
+            header.push(button("update", "button.update"));
+        }
+        nodes.push(line(header));
 
         let mut rows = Vec::new();
         let mut pos = 0;
@@ -294,6 +302,11 @@ impl Sidebar {
                     .context(t("panel.stale"))?
                     .0;
             }
+            ("winc/click", "update")
+                if self.remote.is_some() && !self.stage.data.location.is_empty() =>
+            {
+                self.stage.pending = Some((t("remote.update").into(), json!({"op":"update"})));
+            }
             ("winc/click", "preview") => {
                 let patch = self.request(json!({"op":"preview","scope":self.stage.scope()}))?;
                 show_patch(patch)?;
@@ -402,10 +415,13 @@ impl Sidebar {
     }
 
     fn file_action(&mut self, action: &str, row: Row) -> Result<()> {
-        let svn = Svn::new(self.root.clone());
+        let svn = self.svn();
         let path = svn.local_path(&row.0)?;
         self.stage.selected = path.clone();
-        let full = self.root.join(&path);
+        let file = match &self.remote {
+            Some(remote) => remote.file(&path)?,
+            None => json!({"path":self.root.join(&path)}),
+        };
         let double = self.preview.take().is_some_and(|(_, r)| r == row);
         match action {
             "select" if !double => {
@@ -415,8 +431,11 @@ impl Sidebar {
                 ));
             }
             "select" | "open" => {
-                ensure!(full.is_file(), t("script.missingFile"));
-                send("winc/openFile", json!({"path":full}))?;
+                ensure!(
+                    self.remote.is_some() || self.root.join(&path).is_file(),
+                    t("script.missingFile")
+                );
+                send("winc/openFile", file)?;
             }
             "history" => self.show(2, Some(path))?,
             "compare" => {
@@ -424,7 +443,7 @@ impl Sidebar {
                 let right = if absent {
                     json!({"text":"","title":path})
                 } else {
-                    json!({"path":full})
+                    file
                 };
                 if base.len() < DIFF_LIMIT
                     && let Ok(text) = std::str::from_utf8(&base)
@@ -441,6 +460,7 @@ impl Sidebar {
                         return frame(body);
                     }
                 }
+                ensure!(self.remote.is_none(), t("remote.large"));
                 // A separate helper owns the temporary BASE until --wait returns,
                 // even when the plugin is disabled with the diff still open.
                 let child = std::process::Command::new(std::env::current_exe()?)
@@ -460,7 +480,11 @@ impl Sidebar {
                 });
             }
             "merge" => {
-                svn::dispatch(&svn, &["merge", &path])?;
+                if self.remote.is_some() {
+                    send("winc/openFile", file)?;
+                } else {
+                    svn::dispatch(&svn, &["merge", &path])?;
+                }
             }
             "revert" | "folder" => {
                 let warning = if action == "revert" {

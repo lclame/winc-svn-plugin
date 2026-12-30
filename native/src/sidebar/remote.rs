@@ -1,502 +1,226 @@
-//! Keep SSH paths on the host. Never pass them to local filesystem APIs.
+//! Winc owns the SSH connection. The sidebar worker serializes commands, while
+//! the stdin reader routes replies directly so UI events cannot block a reply.
 use super::*;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Op {
-    Status,
-    Log,
-    Info,
-    Diff,
-    Add,
-    Revert,
-    Update,
-    Commit,
+pub(crate) const FORMAT: &str = "--format=%f:%s:%n";
+static PENDING: Mutex<Option<(u64, mpsc::Sender<Value>)>> = Mutex::new(None);
+static SESSION: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn invalidate() -> u64 {
+    let mut pending = PENDING.lock().unwrap();
+    let epoch = SESSION.fetch_add(1, Ordering::SeqCst) + 1;
+    pending.take();
+    epoch
 }
-impl Op {
-    fn write(self) -> bool {
-        matches!(self, Self::Add | Self::Revert | Self::Update | Self::Commit)
+pub(super) fn route(msg: &Value) -> bool {
+    if !msg["method"].is_null() {
+        return false;
     }
-    fn label(self) -> &'static str {
-        t(match self {
-            Self::Status => "panel.changes",
-            Self::Log => "sidebar.log",
-            Self::Info => "sidebar.info",
-            Self::Diff => "action.diff-selected",
-            Self::Add => "remote.add",
-            Self::Update => "button.update",
-            Self::Revert => "action.revert-selected",
-            Self::Commit => "action.commit",
-        })
+    let mut slot = PENDING.lock().unwrap();
+    if slot.as_ref().is_some_and(|(id, _)| msg["id"] == *id) {
+        let (_, tx) = slot.take().unwrap();
+        let _ = tx.send(msg.clone());
+        return true;
     }
+    false
 }
 
-struct Change {
-    path: String,
-    code: &'static str,
-    list: String,
-    checked: bool,
-}
-
-fn status(xml: &str) -> Result<Vec<Change>> {
-    let doc = roxmltree::Document::parse(xml)?;
-    ensure!(
-        doc.root_element().has_tag_name("status"),
-        "Invalid SVN status"
-    );
-    let mut rows = Vec::new();
-    for entry in doc.descendants().filter(|n| n.has_tag_name("entry")) {
-        let path = entry.attribute("path").context("Missing SVN path")?;
-        ensure!(
-            !path.contains(['\\', '\0', '\n', '\r'])
-                && (path == "." || path.split('/').all(|part| !matches!(part, "" | "." | ".."))),
-            "Invalid relative SVN path"
-        );
-        let wc = entry
-            .children()
-            .find(|n| n.has_tag_name("wc-status"))
-            .context("Missing wc-status")?;
-        let code = match (wc.attribute("item"), wc.attribute("props")) {
-            _ if wc.attribute("tree-conflicted") == Some("true") => "C",
-            (_, Some("conflicted")) | (Some("conflicted"), _) => "C",
-            (Some("modified"), _) | (Some("normal"), Some("modified")) => "M",
-            (Some("added"), _) => "A",
-            (Some("deleted"), _) => "D",
-            (Some("replaced"), _) => "R",
-            (Some("unversioned"), _) => "?",
-            (Some("missing"), _) => "!",
-            (Some("normal" | "external" | "ignored"), _) => continue,
-            _ => "~",
-        };
-        rows.push(Change {
-            path: path.into(),
-            code,
-            list: entry
-                .ancestors()
-                .find(|n| n.has_tag_name("changelist"))
-                .and_then(|n| n.attribute("name"))
-                .unwrap_or("")
-                .into(),
-            checked: false,
-        });
-    }
-    Ok(rows)
-}
-
-#[derive(Default)]
-pub(super) struct Remote {
-    cwd: Value,
-    pending: Option<(u64, Op)>,
-    generation: u64,
-    verify: Option<Op>,
-    review: Option<Op>,
-    report: Option<String>,
-    rows: Vec<Change>,
-    ready: bool,
-    offset: usize,
-    message: String,
-    notice: String,
+#[derive(Clone)]
+pub(crate) struct Remote {
+    pub host: String,
+    pub root: String,
+    pub epoch: u64,
 }
 
 impl Remote {
-    pub(super) fn new(place: &Value) -> Option<Self> {
+    pub fn new(place: &Value, epoch: u64) -> Option<Self> {
         let host = place["host"].as_str()?;
-        let path = place["path"].as_str()?;
-        if host.is_empty() || !path.starts_with('/') || path.split('/').any(|p| p == "..") {
+        let root = place["path"].as_str()?;
+        if host.is_empty() || !root.starts_with('/') || root.split('/').any(|p| p == "..") {
             return None;
         }
         Some(Self {
-            cwd: json!({"remote":{"host":host,"path":path}}),
-            ..Self::default()
+            host: host.into(),
+            root: root.into(),
+            epoch,
         })
     }
-
-    pub(super) fn accepts(&self, msg: &Value) -> bool {
-        self.pending.is_some_and(|(id, _)| msg["id"] == id)
-    }
-
-    fn selected(&self) -> impl Iterator<Item = &Change> {
-        self.rows.iter().filter(|r| r.checked)
-    }
-
-    fn start(&mut self, op: Op, target: Option<&str>, limit: usize) -> Result<()> {
-        ensure!(self.pending.is_none(), "SVN busy");
-        let mut argv = vec!["svn".to_owned()];
-        let args: &[&str] = match op {
-            Op::Status => &["status", "--xml", "--ignore-externals"],
-            Op::Log => &["log", "--limit", &limit.to_string()],
-            Op::Info => &["info"],
-            Op::Diff => &["diff", "--internal-diff"],
-            Op::Add => &["add", "--depth", "empty"],
-            Op::Revert => &["revert", "--depth", "empty"],
-            Op::Update => &["update", "--ignore-externals"],
-            Op::Commit => &[
-                "commit",
-                "--depth",
-                "empty",
-                "--encoding",
-                "UTF-8",
-                "-F",
-                "-",
-            ],
-        };
-        argv.extend(args.iter().map(|s| s.to_string()));
-        argv.extend(["--non-interactive".into(), "--".into()]);
-        // Positional diff targets are literal. Other commands parse peg revisions.
-        let peg = |p: &str| {
-            if op == Op::Diff {
-                format!("./{p}")
-            } else if p == "." {
-                ".".to_string()
-            } else {
-                format!("./{p}@")
-            }
-        };
-        if matches!(op, Op::Add | Op::Revert | Op::Commit) {
-            ensure!(self.selected().next().is_some(), "Empty selection");
-            argv.extend(self.selected().map(|r| peg(&r.path)));
+    pub fn relative(&self, path: &str) -> Result<String> {
+        let p = if path.starts_with('/') {
+            path.strip_prefix(self.root.trim_end_matches('/'))
+                .and_then(|s| s.strip_prefix('/'))
+                .context(t("script.outsideProject"))?
         } else {
-            argv.push(peg(target.unwrap_or(".")));
+            path.strip_prefix("./").unwrap_or(path)
+        };
+        ensure!(
+            p == "."
+                || (!p.contains(['\\', '\r', '\n', '\0'])
+                    && p.split('/').all(|s| !matches!(s, "" | "." | ".." | ".svn"))),
+            "{}",
+            t("script.outsideProject")
+        );
+        Ok(p.into())
+    }
+    pub fn file(&self, path: &str) -> Result<Value> {
+        Ok(
+            json!({"remote":{"host":self.host,"path":format!("{}/{}",self.root.trim_end_matches('/'),self.relative(path)?)}}),
+        )
+    }
+    pub fn editor_path(&self, place: &Value) -> Option<String> {
+        let r = &place["remote"];
+        if r["host"] != self.host {
+            return None;
         }
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let stdin = if op == Op::Commit {
-            self.message.as_str()
-        } else {
-            ""
-        };
+        self.relative(r["path"].as_str()?).ok()
+    }
+    fn run(&self, argv: Vec<&str>, stdin: &str, write: bool) -> Result<String> {
         ensure!(
             argv.len() <= 1024 && stdin.len() <= 512 * 1024,
             "{}",
             t("sidebar.tooLarge")
         );
-        let body=json!({"jsonrpc":"2.0","method":"winc/run","id":id,
-            "params":{"cwd":self.cwd,"argv":argv,"stdin":stdin,"timeout":if op.write(){600}else{60}}}).to_string();
+        let timeout = if write { 600 } else { 60 };
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let body = json!({"jsonrpc":"2.0","method":"winc/run","id":id,
+            "params":{"cwd":{"remote":{"host":self.host,"path":self.root}},
+            "argv":argv,"stdin":stdin,"timeout":timeout}})
+        .to_string();
         ensure!(body.len() <= DIFF_LIMIT, "{}", t("sidebar.tooLarge"));
-        frame(body)?;
-        self.pending = Some((id, op));
-        self.report = None;
-        if op == Op::Status || op.write() {
-            self.ready = false
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut pending = PENDING.lock().unwrap();
+            ensure!(
+                SESSION.load(Ordering::SeqCst) == self.epoch,
+                "{}",
+                t("remote.failed")
+            );
+            frame(body)?;
+            *pending = Some((id, tx));
         }
+        let reply = rx.recv_timeout(Duration::from_secs(timeout + 5));
+        PENDING.lock().unwrap().take();
+        let warning = if write { t("remote.unknown") } else { "" };
+        if write && reply.is_err() {
+            send("winc/notify", json!({"message":warning,"level":"error"}))?;
+        }
+        let msg = reply.with_context(|| format!("{} {warning}", t("remote.failed")))?;
+        let r = &msg["result"];
+        let err = msg["error"]["message"]
+            .as_str()
+            .or_else(|| r["stderr"].as_str())
+            .unwrap_or("")
+            .trim();
+        ensure!(
+            r["code"] == 0 && r["timedOut"] != true,
+            "{} {warning}\n{}",
+            t("remote.failed"),
+            err.chars().take(1800).collect::<String>()
+        );
+        ensure!(
+            r["stdoutTruncated"] != true && r["stderrTruncated"] != true,
+            "{} {warning}",
+            t("remote.large")
+        );
+        if argv[1] == "--non-interactive" && argv[2] == "status" {
+            ensure!(err.is_empty(), "{err}")
+        }
+        let text = r["stdout"].as_str().context(t("remote.failed"))?;
+        if text.contains('\u{fffd}') {
+            ensure!(
+                argv[0] == "svn" && !argv.contains(&"--xml") && !matches!(argv[2], "cat" | "diff"),
+                "{}",
+                t("remote.large")
+            );
+            send("winc/notify", json!({"message":t("remote.encoding")}))?;
+        }
+        Ok(text.into())
+    }
+
+    pub fn svn(&self, args: &[&str], input: Option<&str>) -> Result<Vec<u8>> {
+        let write = matches!(
+            args[0],
+            "add" | "delete" | "revert" | "commit" | "changelist" | "update" | "resolve"
+        );
+        let mut argv = vec!["svn", "--non-interactive"];
+        argv.extend_from_slice(args);
+        Ok(self.run(argv, input.unwrap_or(""), write)?.into_bytes())
+    }
+
+    pub fn validate_targets<'a>(
+        &self,
+        targets: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
+        let mut inspect = Vec::new();
+        for (path, code) in targets {
+            self.relative(path)?;
+            if matches!(code, "!" | "D") {
+                // Deleted parents need not exist. SVN checks these against its metadata.
+                continue;
+            }
+            inspect.push(path);
+        }
+        let meta = self.metadata(inspect.into_iter())?;
+        ensure!(
+            meta.values().all(|v| matches!(v.0, 0x4000 | 0x8000)),
+            t("script.regularFile")
+        );
         Ok(())
     }
 
-    pub(super) fn finish(&mut self, msg: &Value) -> Result<()> {
-        let (id, op) = self.pending.take().unwrap();
-        let verify = self.verify.take();
-        let result = &msg["result"];
-        let out = result["stdout"].as_str().unwrap_or("");
-        let err = msg["error"]["message"]
-            .as_str()
-            .or_else(|| result["stderr"].as_str())
-            .unwrap_or("")
-            .trim();
-        let warn = if op.write() { t("remote.unknown") } else { "" };
-        ensure!(
-            result["code"] == 0 && result["timedOut"] != true,
-            "{} {warn}\n{}",
-            t("remote.failed"),
-            short(err, 2000)
-        );
-        ensure!(
-            result["stdoutTruncated"] != true
-                && result["stderrTruncated"] != true
-                && (op != Op::Status || !out.contains('\u{fffd}')),
-            "{} {warn}",
-            t("remote.large")
-        );
-        if op == Op::Status {
-            ensure!(err.is_empty(), "{}", short(err, 2000));
-            let fresh = status(out)?;
-            if let Some(write) = verify {
-                // Never retry this write. Only continue the exact selection just reviewed.
-                let by_path: std::collections::HashMap<_, _> =
-                    fresh.iter().map(|r| (r.path.as_str(), r)).collect();
+    // GNU stat does not follow final symlinks. Check each ancestor before allowing
+    // a write, and never interpret a missing result as a regular file.
+    pub fn metadata<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<HashMap<String, (u32, u64)>> {
+        let mut paths = BTreeSet::new();
+        let mut parents = BTreeSet::new();
+        for name in names {
+            self.relative(name)?;
+            if name == "." {
+                continue;
+            }
+            let mut path = name;
+            loop {
+                paths.insert(format!("./{path}"));
+                let Some((parent, _)) = path.rsplit_once('/') else {
+                    break;
+                };
+                parents.insert(parent.to_string());
+                path = parent;
+            }
+        }
+        let paths: Vec<_> = paths.into_iter().collect();
+        let mut result = HashMap::new();
+        for chunk in paths.chunks(500) {
+            let mut argv = vec!["stat", FORMAT, "--"];
+            argv.extend(chunk.iter().map(String::as_str));
+            let output = self.run(argv, "", false)?;
+            let mut lines = output.lines();
+            for target in chunk {
+                let mut fields = lines.next().context(t("panel.stale"))?.splitn(3, ':');
+                let mode = u32::from_str_radix(fields.next().unwrap(), 16)? & 0xf000;
+                let size = fields.next().context(t("panel.stale"))?.parse()?;
                 ensure!(
-                    self.selected().all(|r| by_path
-                        .get(r.path.as_str())
-                        .is_some_and(|n| n.code == r.code && n.list == r.list)),
+                    fields.next() == Some(target.as_str()),
                     "{}",
                     t("panel.stale")
                 );
-                return self.start(write, None, 0);
+                result.insert(target[2..].to_owned(), (mode, size));
             }
-            self.rows = fresh;
-            self.generation = id;
-            self.ready = true;
-            self.offset = 0;
-        } else if op.write() {
-            if op == Op::Commit {
-                self.message.clear();
-                send(
-                    "winc/setInput",
-                    json!({"page":"svn","id":"message","value":""}),
-                )?;
-            }
-            self.notice = short(&format!("{out}\n{err}"), 500);
-            self.start(Op::Status, None, 0)?;
-        } else {
-            // Non-UTF8 dates can be lossy on Windows. These reports are display-only.
-            let warning = if out.contains('\u{fffd}') {
-                t("remote.encoding")
-            } else {
-                ""
-            };
-            let body = format!("{warning}{out}\n{err}");
-            ensure!(body.len() <= 60000, "{}", t("remote.large"));
-            self.report = Some(if body.trim().is_empty() {
-                t("remote.empty").into()
-            } else {
-                body
-            });
+            ensure!(lines.next().is_none(), "{}", t("panel.stale"));
         }
-        Ok(())
-    }
 
-    fn allowed(&self, op: Op) -> bool {
-        self.ready
-            && self.selected().next().is_some()
-            && self.selected().all(|r| {
-                (r.list.is_empty() || r.list == svn::STAGED)
-                    && match op {
-                        Op::Add => r.code == "?",
-                        Op::Revert => matches!(r.code, "A" | "M" | "R" | "!"),
-                        Op::Commit => matches!(r.code, "A" | "M" | "R"),
-                        _ => false,
-                    }
-            })
-    }
-
-    pub(super) fn nodes(&self, error: &str) -> Vec<Value> {
-        let remote = &self.cwd["remote"];
-        let mut nodes = vec![text(&short(
-            &format!(
-                "{} · {}",
-                remote["host"].as_str().unwrap(),
-                remote["path"].as_str().unwrap()
-            ),
-            150,
-        ))];
-        if !error.is_empty() {
-            nodes.push(json!({"type":"text","tone":"error","text":short(error,2500)}))
-        }
-        if self.pending.is_some() {
-            nodes.push(text(t("remote.busy")));
-            return nodes;
-        }
-        if let Some(op) = self.review {
-            let mut body = match op {
-                Op::Update => t("remote.update"),
-                Op::Revert => t("confirm.revert-selected"),
-                _ => t("remote.review"),
-            }
-            .to_owned();
-            if op == Op::Commit {
-                body.push_str(&format!("\n\n{}\n", self.message))
-            }
-            if op != Op::Update {
-                for r in self.selected() {
-                    body.push_str(&format!("\n{}  {}", r.code, r.path))
-                }
-            }
-            nodes.push(text(op.label()));
-            nodes.push(json!({"type":"box","id":"review","grow":true,"children":[text(&body)]}));
-            nodes.push(line(vec![
-                button("cancel", "panel.cancel"),
-                primary("confirm", "sidebar.confirm", false),
-            ]));
-            return nodes;
-        }
-        if let Some(body) = &self.report {
-            nodes.push(button("back", "remote.back"));
-            nodes.push(json!({"type":"box","id":"report","grow":true,"children":[text(body)]}));
-            return nodes;
-        }
-        nodes.push(line(vec![
-            icon("refresh", "panel.refresh", "refresh"),
-            button("log", "sidebar.log"),
-            button("info", "sidebar.info"),
-            json!({"type":"button","id":"update","text":Op::Update.label(),"disabled":!self.ready}),
-        ]));
-        if !self.notice.is_empty() {
-            nodes.push(text(&self.notice))
-        }
-        if !self.ready {
-            return nodes;
-        }
-        let mut list = vec![];
-        let generation = self.generation;
-        for (i, r) in self.rows.iter().enumerate().skip(self.offset).take(BATCH) {
-            list.push(line(vec![
-                json!({"type":"checkbox","id":format!("check-{generation}-{i}"),"disabled":!r.list.is_empty() && r.list!=svn::STAGED,"value":r.checked}),
-                json!({"type":"box","id":format!("file-{generation}-{i}"),"click":true,"grow":true,"children":[text(&format!("{}  {}",r.code,short(&r.path,150)))]}),
-                menu(&format!("menu-{generation}-{i}"),vec![t("action.diff-selected"),t("sidebar.history"),t("action.open-selected")]),
-            ]))
-        }
-        if list.is_empty() {
-            list.push(text(t("panel.clean")))
-        }
-        nodes.push(json!({"type":"box","id":"files","grow":true,"children":list}));
-        if self.rows.len() > BATCH {
-            nodes.push(page_controls("files", self.offset, self.rows.len()))
-        }
-        nodes.push(json!({"type":"input","id":"message","multiline":true,"minLines":3,"value":self.message,"placeholder":t("input.message.placeholder")}));
-        nodes.push(line(vec![
-            json!({"type":"button","id":"add","text":Op::Add.label(),"disabled":!self.allowed(Op::Add)}),
-            json!({"type":"button","id":"revert","text":Op::Revert.label(),"disabled":!self.allowed(Op::Revert)}),
-            primary("commit","action.commit",!self.allowed(Op::Commit))
-        ]));
-        nodes
-    }
-}
-
-fn short(s: &str, max: usize) -> String {
-    match s.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", &s[..i]),
-        None => s.into(),
-    }
-}
-
-impl Sidebar {
-    pub(super) fn remote_event(&mut self, method: &str, p: &Value) -> Result<bool> {
-        let r = self.remote.as_mut().unwrap();
-        match method {
-            "winc/connectionChanged" if p["host"] == r.cwd["remote"]["host"] => {
-                r.review = None;
-                r.verify = None;
-                r.ready = false;
-                if p["state"] != "connected" {
-                    if r.pending.take().is_some_and(|(_, op)| op.write()) {
-                        r.notice = t("remote.unknown").into()
-                    }
-                    self.error = t("remote.failed").into();
-                    return Ok(self.open);
-                }
-                if !self.open {
-                    return Ok(false);
-                }
-            }
-            "winc/pageClosed" => {
-                r.verify = None;
-                self.open = false;
-                r.review = None;
-                return Ok(false);
-            }
-            "winc/pageOpened" if p["page"] == "svn" => self.open = true,
-            "winc/workspaceChanged" | "winc/initialize" if self.open => {}
-            "winc/settingsChanged" => return Ok(self.open),
-            "winc/documentSaved"
-                if self.open
-                    && r.review.is_none()
-                    && r.report.is_none()
-                    && r.selected().next().is_none() => {}
-            "winc/click" | "winc/change" | "winc/input" | "winc/submit"
-                if self.open && p["page"] == "svn" && r.pending.is_none() =>
-            {
-                let id = p["id"].as_str().unwrap_or("");
-                let click = method == "winc/click";
-                if let Some(op) = r.review {
-                    if !click || !matches!(id, "confirm" | "cancel") {
-                        return Ok(false);
-                    }
-                    r.review = None;
-                    if id == "confirm" {
-                        if op == Op::Update {
-                            r.start(op, None, self.limit)?
-                        } else {
-                            r.start(Op::Status, None, self.limit)?;
-                            r.verify = Some(op);
-                        }
-                    }
-                    return Ok(true);
-                }
-                if r.report.is_some() {
-                    if click && id == "back" {
-                        r.report = None;
-                        return Ok(true);
-                    }
-                    return Ok(false);
-                }
-                if id == "message" && matches!(method, "winc/input" | "winc/submit") {
-                    r.message = p["value"].as_str().unwrap_or("").to_owned();
-                    if method == "winc/input" {
-                        return Ok(false);
-                    }
-                }
-                self.error.clear();
-                r.notice.clear();
-                match (method, id) {
-                    ("winc/click", "refresh") => r.start(Op::Status, None, self.limit)?,
-                    ("winc/click", "log") => r.start(Op::Log, None, self.limit)?,
-                    ("winc/click", "info") => r.start(Op::Info, None, self.limit)?,
-                    ("winc/click", "update") if r.ready => r.review = Some(Op::Update),
-                    ("winc/click", "next-files") if r.offset + BATCH < r.rows.len() => {
-                        r.offset += BATCH
-                    }
-                    ("winc/click", "prev-files") => r.offset = r.offset.saturating_sub(BATCH),
-                    ("winc/click", "commit" | "add" | "revert") | ("winc/submit", "message") => {
-                        let op = match id {
-                            "add" => Op::Add,
-                            "revert" => Op::Revert,
-                            _ => Op::Commit,
-                        };
-                        ensure!(r.allowed(op), "{}", t("panel.stale"));
-                        if op == Op::Commit {
-                            ensure!(!r.message.trim().is_empty(), "{}", t("message.empty"))
-                        }
-                        ensure!(
-                            r.selected().map(|row| row.path.len() + 5).sum::<usize>()
-                                + r.message.len()
-                                < 50000,
-                            "{}",
-                            t("sidebar.tooLarge")
-                        );
-                        r.review = Some(op);
-                    }
-                    _ if r.ready => {
-                        let Some((kind, index)) = id.split_once('-') else {
-                            return Ok(false);
-                        };
-                        let Some((generation, index)) = index.split_once('-') else {
-                            return Ok(false);
-                        };
-                        if generation.parse() != Ok(r.generation) {
-                            return Ok(false);
-                        }
-                        let Some(row) = index.parse::<usize>().ok().and_then(|i| r.rows.get_mut(i))
-                        else {
-                            return Ok(false);
-                        };
-                        let path = row.path.clone();
-                        match (method, kind, p["value"].as_u64()) {
-                            ("winc/change", "check", _) => row.checked = p["value"] == true,
-                            ("winc/click", "file", _) | ("winc/change", "menu", Some(0)) => {
-                                r.start(Op::Diff, Some(&path), self.limit)?
-                            }
-                            ("winc/change", "menu", Some(1)) => {
-                                r.start(Op::Log, Some(&path), self.limit)?
-                            }
-                            ("winc/change", "menu", Some(2)) => {
-                                let mut remote = r.cwd["remote"].clone();
-                                remote["path"] = json!(format!(
-                                    "{}/{}",
-                                    remote["path"].as_str().unwrap().trim_end_matches('/'),
-                                    path
-                                ));
-                                send("winc/openFile", json!({"remote":remote}))?;
-                            }
-                            _ => return Ok(false),
-                        }
-                    }
-                    _ => return Ok(false),
-                }
-                return Ok(true);
-            }
-            _ => return Ok(false),
-        }
-        if r.pending.is_none() {
-            self.error.clear();
-            r.start(Op::Status, None, self.limit)?;
-        }
-        Ok(true)
+        ensure!(
+            parents
+                .iter()
+                .all(|path| result.get(path).is_some_and(|v| v.0 == 0x4000)),
+            t("script.regularFile")
+        );
+        Ok(result)
     }
 }

@@ -46,6 +46,7 @@
   "permissions": [
     {"kind": "process", "command": "${plugin:dir}/.winc-bin/bin/winc-svn-ui", "args": ["svn"]},
     {"kind": "process", "command": "svn"},
+    {"kind": "process", "command": "stat", "args": ["--format=%f:%s:%n", "--"]},
     "file"
   ],
   "requires": [
@@ -743,7 +744,7 @@
         "where": "toolbar",
         "title": "%button.changes%",
         "icon": "svn.svg",
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"]}
       },
       {"command": "compare", "where": "toolbar", "title": "%button.compare%", "icon": "winc:diff", "when": {"projectFiles": [".svn"], "remote": false}},
       {
@@ -751,7 +752,7 @@
         "where": "toolbar",
         "title": "%button.commit%",
         "icon": "winc:git-commit",
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"]}
       },
       {"command": "update", "where": "toolbar", "title": "%button.update%", "icon": "winc:download", "when": {"projectFiles": [".svn"]}},
       {
@@ -759,21 +760,14 @@
         "where": "tabBar",
         "title": "%button.log%",
         "icon": "winc:history",
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"]}
       },
       {
         "command": "main:lizhian.svn.info",
         "where": "statusBar",
         "title": "%button.info%",
         "icon": "svn.svg",
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false}
-      },
-      {
-        "command": "info-remote",
-        "where": "statusBar",
-        "title": "%button.info%",
-        "icon": "winc:git-branch",
-        "when": {"projectFiles": [".svn"], "remote": true}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"]}
       }
     ],
     "menus": [
@@ -781,7 +775,7 @@
         "command": "page:lizhian.svn.svn",
         "where": ["project"],
         "icon": "winc:checklist",
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false},
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"]},
         "title": "%button.changes%"
       },
       {"command": "compare", "where": ["file", "tab", "editor"], "icon": "winc:diff", "when": {"projectFiles": [".svn"], "remote": false}},
@@ -789,10 +783,9 @@
         "command": "main:lizhian.svn.history",
         "where": ["file", "tab", "editor"],
         "icon": "winc:history",
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false},
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"]},
         "title": "%cmd.history%"
       },
-      {"command": "history-text", "where": ["file", "tab", "editor"], "icon": "winc:history", "when": {"projectFiles": [".svn"], "remote": true}},
       {"command": "blame", "where": ["file", "tab", "editor"], "icon": "winc:list", "when": {"projectFiles": [".svn"]}},
       {"command": "stage", "where": ["file", "tab", "editor"], "icon": "winc:git-commit", "when": {"projectFiles": [".svn"], "remote": false}},
       {"command": "unstage", "where": ["file", "tab", "editor"], "icon": "winc:restart", "when": {"projectFiles": [".svn"], "remote": false}},
@@ -807,7 +800,7 @@
         "command": "main:lizhian.svn.scope",
         "where": ["project"],
         "icon": "winc:git-commit",
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false},
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"]},
         "title": "%input.scope%"
       },
       {"command": "update", "where": ["project"], "icon": "winc:download", "when": {"projectFiles": [".svn"]}},
@@ -815,7 +808,7 @@
         "command": "main:lizhian.svn.log",
         "where": ["project"],
         "icon": "winc:history",
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false},
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"]},
         "title": "%button.log%"
       },
       {"command": "diff-all", "where": ["project"], "icon": "winc:diff", "when": {"projectFiles": [".svn"]}},
@@ -826,49 +819,49 @@
         "command": "page:lizhian.svn.svn",
         "key": "cmd+0",
         "platforms": ["macos"],
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false, "settings": {"gitKeys": true}}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "settings": {"gitKeys": true}}
       },
       {
         "command": "page:lizhian.svn.svn",
         "key": "alt+0",
         "platforms": ["windows", "linux"],
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false, "settings": {"gitKeys": true}}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "settings": {"gitKeys": true}}
       },
       {
         "command": "main:lizhian.svn.log",
         "key": "cmd+9",
         "platforms": ["macos"],
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false, "settings": {"gitKeys": true}}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "settings": {"gitKeys": true}}
       },
       {
         "command": "main:lizhian.svn.log",
         "key": "alt+9",
         "platforms": ["windows", "linux"],
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false, "settings": {"gitKeys": true}}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "settings": {"gitKeys": true}}
       },
       {
         "command": "main:lizhian.svn.commit",
         "key": "cmd+k",
         "platforms": ["macos"],
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false, "settings": {"gitKeys": true}}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "settings": {"gitKeys": true}}
       },
       {
         "command": "main:lizhian.svn.commit",
         "key": "ctrl+k",
         "platforms": ["windows", "linux"],
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false, "settings": {"gitKeys": true}}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "settings": {"gitKeys": true}}
       },
       {
         "command": "main:lizhian.svn.scope",
         "key": "cmd+shift+k",
         "platforms": ["macos"],
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false, "settings": {"gitKeys": true}}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "settings": {"gitKeys": true}}
       },
       {
         "command": "main:lizhian.svn.scope",
         "key": "ctrl+shift+k",
         "platforms": ["windows", "linux"],
-        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "remote": false, "settings": {"gitKeys": true}}
+        "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "settings": {"gitKeys": true}}
       },
       {"command": "update", "key": "cmd+t", "platforms": ["macos"], "when": {"projectFiles": [".svn"], "remote": false, "settings": {"gitKeys": true}}},
       {

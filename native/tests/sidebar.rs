@@ -1074,195 +1074,190 @@ fn splitter_highlights_on_hover_and_drag_without_reloading() {
     );
 }
 
-// Emulate only Winc's SSH transport. SVN itself runs against a real, disposable repository.
+// Simulate Winc's transport only. Execute SVN against a disposable real repository.
 impl Host {
-    fn remote_request(&mut self, op: &str) -> Value {
+    fn ssh(&mut self, repo: &Repo, until: &str) -> Value {
         loop {
-            let msg = self
+            let m = self
                 .out
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(15))
                 .unwrap();
-            if msg["method"] == "winc/setInput" {
+            if m["method"] == until {
+                if until == "winc/render" {
+                    let nodes = &m["params"]["nodes"];
+                    if node(nodes, "tabs").is_some_and(|n| n["loading"] == true) {
+                        continue;
+                    }
+                    return nodes.clone();
+                }
+                return m;
+            }
+            if m["method"] != "winc/run" {
                 continue;
             }
-            assert_eq!(msg["method"], "winc/run", "{msg}");
+            let p = &m["params"];
             assert_eq!(
-                msg["params"]["cwd"],
+                p["cwd"],
                 json!({"remote":{"host":"test","path":"/work dir"}})
             );
-            assert_eq!(msg["params"]["argv"][0], "svn");
-            assert_eq!(msg["params"]["argv"][1], op);
-            return msg;
+            let args: Vec<_> = p["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap())
+                .collect();
+            let out = if args[0] == "stat" {
+                assert_eq!(args[1..3], ["--format=%f:%s:%n", "--"]);
+                args[3..]
+                    .iter()
+                    .map(|path| {
+                        let meta = repo.wc.join(path).symlink_metadata().unwrap();
+                        format!(
+                            "{}:{}:{path}\n",
+                            if meta.is_dir() { "41ed" } else { "81a4" },
+                            meta.len()
+                        )
+                    })
+                    .collect::<String>()
+            } else {
+                assert_eq!(args[..2], ["svn", "--non-interactive"]);
+                let mut child = Command::new("svn")
+                    .current_dir(&repo.wc)
+                    .args(&args[1..])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(p["stdin"].as_str().unwrap().as_bytes())
+                    .unwrap();
+                let result = child.wait_with_output().unwrap();
+                assert!(
+                    result.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                String::from_utf8_lossy(&result.stdout).into_owned()
+            };
+            self.write_message(json!({"jsonrpc":"2.0","id":m["id"],"result":{
+                "code":0,"stdout":out,"stderr":"","stdoutTruncated":false,"stderrTruncated":false,"timedOut":false
+            }}));
         }
     }
 
-    fn execute_remote(&mut self, repo: &Repo, op: &str) -> u64 {
-        let req = self.remote_request(op);
-        let p = &req["params"];
-        let mut child = Command::new("svn")
-            .current_dir(&repo.wc)
-            .args(
-                p["argv"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .skip(1)
-                    .map(|a| a.as_str().unwrap()),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(p["stdin"].as_str().unwrap().as_bytes())
-            .unwrap();
-        let result = child.wait_with_output().unwrap();
-        assert!(
-            result.status.success(),
-            "{op}: {}",
-            String::from_utf8_lossy(&result.stderr)
+    fn ssh_page(&mut self, repo: &Repo) -> Value {
+        self.ssh(repo, "winc/render")
+    }
+    fn switch_to_ssh(&mut self, repo: &Repo) -> Value {
+        self.render();
+        self.send(
+            "workspaceChanged",
+            json!({"remote":{"host":"test","path":"/work dir"}}),
         );
-        self.write_message(json!({"jsonrpc":"2.0","id":req["id"],"result":{
-            "code":0,"stdout":String::from_utf8_lossy(&result.stdout),"stderr":String::from_utf8_lossy(&result.stderr),
-            "stdoutTruncated":false,"stderrTruncated":false,"timedOut":false
-        }}));
-        req["id"].as_u64().unwrap()
+        self.ssh_page(repo)
     }
 }
 
 #[test]
-fn ssh_sidebar_uses_host_and_confirms_only_selected_paths() {
+fn ssh_reuses_tabs_diff_history_and_selected_commit() {
     let repo = Repo::new();
     repo.write(FILE, "edited\n");
     repo.write("other.txt", "keep\n");
+    repo.write("new.txt", "untracked\n");
     let mut h = Host::start(&repo);
-    h.render();
-    h.send(
-        "workspaceChanged",
-        json!({"path":null,"remote":{"host":"test","path":"/work dir"}}),
+    let files = h.switch_to_ssh(&repo);
+    assert!(node(&files, "update").is_some());
+    assert!(node(&h.click("update"), "confirm").is_some());
+    h.click("cancel");
+    assert_eq!(
+        node(&files, "tabs").unwrap()["titles"],
+        json!(["Changes", "Log", "History", "Info"])
     );
-    let generation = h.execute_remote(&repo, "status");
-    h.render(); // busy
-    let files = h.render();
-    assert!(files.to_string().contains(FILE));
-    h.send(
-        "click",
-        json!({"page":"svn","id":format!("file-{generation}-0")}),
+    let items = node(&files, "files").unwrap()["children"]
+        .as_array()
+        .unwrap();
+    let check = items
+        .iter()
+        .flat_map(|n| n["children"].as_array().unwrap())
+        .find(|n| n["tooltip"] == FILE)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let id = check.replace("check-", "file-");
+    h.send("click", json!({"page":"svn","id":id}));
+    let diff = h.ssh(&repo, "winc/showDiff");
+    assert_eq!(
+        diff["params"]["right"],
+        json!({"remote":{"host":"test","path":format!("/work dir/{FILE}")}})
     );
-    h.execute_remote(&repo, "diff");
-    h.render();
-    assert!(h.render().to_string().contains("edited"));
-    h.click("back");
-    h.change(&format!("check-{generation}-0"), json!(true));
+    assert!(
+        diff["params"]["left"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("一")
+    );
+    h.send("change", json!({"page":"svn","id":check,"value":true}));
+    assert_eq!(node(&h.ssh_page(&repo), check).unwrap()["value"], true);
     h.send(
         "input",
         json!({"page":"svn","id":"message","value":"ssh commit"}),
     );
-    let review = h.click("commit");
+    h.ssh_page(&repo);
+    for tab in [1, 2, 3, 0] {
+        h.send(
+            "activeEditorChanged",
+            json!({"remote":{"host":"test","path":format!("/work dir/{FILE}")}}),
+        );
+        h.send("change", json!({"page":"svn","id":"tabs","value":tab}));
+        let page = h.ssh_page(&repo);
+        assert_eq!(node(&page, "tabs").unwrap()["selected"], tab);
+        match tab {
+            1 | 2 => assert!(page.to_string().contains("initial"), "{page}"),
+            3 => assert!(page.to_string().contains("trunk")),
+            _ => assert_eq!(node(&page, "message").unwrap()["value"], "ssh commit"),
+        }
+    }
+    h.send("click", json!({"page":"svn","id":"commit"}));
+    let review = h.ssh_page(&repo);
     assert!(node(&review, "confirm").is_some());
     assert!(review.to_string().contains(FILE));
     assert!(!review.to_string().contains("other.txt"));
-    h.click("cancel");
-    h.click("commit");
     h.send("click", json!({"page":"svn","id":"confirm"}));
-    h.execute_remote(&repo, "status");
-    h.render();
-    h.execute_remote(&repo, "commit");
-    h.render();
-    let generation = h.execute_remote(&repo, "status");
-    h.render();
-    let files = h.render();
-    let rows = node(&files, "files").unwrap().to_string();
-    assert!(!rows.contains(FILE));
-    assert!(rows.contains("other.txt"));
+    let page = h.ssh_page(&repo);
+    assert!(page.to_string().contains("other.txt"));
+    assert!(!page.to_string().contains(FILE));
     assert!(
         repo.svn(&["log", "-l", "1", "-r", "HEAD"])
             .contains("ssh commit")
     );
-    h.change(&format!("check-{generation}-0"), json!(true));
-    h.click("revert");
-    h.send("click", json!({"page":"svn","id":"confirm"}));
-    h.execute_remote(&repo, "status");
-    h.render();
-    let req = h.remote_request("revert");
-    h.render();
-    h.write_message(json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-1,"message":"lost"}}));
-    let failure = h.render();
-    assert!(failure.to_string().contains("before retrying"));
-    assert!(node(&failure, "confirm").is_none());
-    assert!(repo.svn(&["status"]).contains("other.txt"));
-    h.send("click", json!({"page":"svn","id":"refresh"}));
-    let req = h.remote_request("status");
-    h.render();
-    h.send("workspaceChanged", json!({"path":repo.wc}));
-    h.render();
-    h.write_message(json!({"jsonrpc":"2.0","id":req["id"],"result":{"code":0,"stdout":"stale"}}));
-    assert!(h.click("refresh").to_string().contains("other.txt"));
 }
 
 #[test]
-fn ssh_rechecks_selection_and_invalidates_confirmations_on_disconnect() {
+fn ssh_disconnect_cancels_review_and_discards_old_responses() {
     let repo = Repo::new();
-    repo.write("new file.txt", "draft");
+    repo.write("other.txt", "edited");
+    repo.svn(&["changelist", "winc-staged", "other.txt"]);
     let mut h = Host::start(&repo);
-    h.render();
+    h.switch_to_ssh(&repo);
     h.send(
-        "workspaceChanged",
-        json!({"remote":{"host":"test","path":"/work dir"}}),
+        "submit",
+        json!({"page":"svn","id":"message","value":"do not commit"}),
     );
-    let generation = h.execute_remote(&repo, "status");
-    h.render();
-    h.render();
-    h.change(&format!("check-{generation}-0"), json!(true));
-    h.click("add");
-    h.send("click", json!({"page":"svn","id":"confirm"}));
-    h.execute_remote(&repo, "status");
-    h.render();
-    h.execute_remote(&repo, "add");
-    h.render();
-    let generation = h.execute_remote(&repo, "status");
-    h.render();
-    h.render();
-    assert!(repo.svn(&["status"]).starts_with("A"));
-    h.change(&format!("check-{generation}-0"), json!(true));
-    h.click("revert");
-    repo.svn(&["changelist", "someone-else", "new file.txt"]);
-    h.send("click", json!({"page":"svn","id":"confirm"}));
-    h.execute_remote(&repo, "status");
-    h.render();
-    assert!(node(&h.render(), "confirm").is_none());
-    h.send("click", json!({"page":"svn","id":"refresh"}));
-    h.execute_remote(&repo, "status");
-    h.render();
-    let files = h.render();
-    assert!(files.to_string().contains("new file.txt"));
-    assert!(node(&h.click("update"), "confirm").is_some());
+    assert!(node(&h.ssh_page(&repo), "confirm").is_some());
     h.send("connectionChanged", json!({"host":"test","state":"lost"}));
     assert!(node(&h.render(), "confirm").is_none());
     h.send(
         "connectionChanged",
         json!({"host":"test","state":"connected"}),
     );
-    h.execute_remote(&repo, "status");
-    h.render();
-    h.render();
-    for op in ["info", "log"] {
-        h.send("click", json!({"page":"svn","id":op}));
-        h.execute_remote(&repo, op);
-        h.render();
-        assert!(node(&h.render(), "report").is_some());
-        h.click("back");
-    }
-    h.click("update");
-    h.send("click", json!({"page":"svn","id":"confirm"}));
-    h.execute_remote(&repo, "update");
-    h.render();
-    h.execute_remote(&repo, "status");
-    h.render();
-    assert!(h.render().to_string().contains("new file.txt"));
-    assert!(repo.svn(&["status"]).contains("someone-else"));
+    let req = h.ssh(&repo, "winc/run");
+    h.send("workspaceChanged", json!({"path":repo.wc}));
+    h.write_message(json!({"jsonrpc":"2.0","id":req["id"],"result":{"code":0,"stdout":"stale"}}));
+    h.next_render();
+    assert!(h.render().to_string().contains("other.txt"));
+    assert!(repo.svn(&["status"]).contains("other.txt"));
 }

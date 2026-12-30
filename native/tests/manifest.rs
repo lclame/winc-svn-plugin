@@ -71,6 +71,7 @@ fn scoped_process_permissions_and_command_safety() {
         json!([
             {"kind":"process","command":helper,"args":["svn"]},
             {"kind":"process","command":"svn"},
+            {"kind":"process","command":"stat","args":["--format=%f:%s:%n","--"]},
             "file"
         ])
     );
@@ -170,12 +171,9 @@ fn scoped_process_permissions_and_command_safety() {
     let status: Vec<_> = buttons
         .iter()
         .filter(|b| b["where"] == "statusBar")
-        .map(|b| (b["when"]["remote"].as_bool().unwrap(), field(b, "command")))
+        .map(|b| field(b, "command"))
         .collect();
-    assert_eq!(
-        status,
-        [(false, "main:lizhian.svn.info"), (true, "info-remote")]
-    );
+    assert_eq!(status, ["main:lizhian.svn.info"]);
     assert_eq!(find("info-remote")["output"], "newDocument");
     assert_eq!(find("info-remote")["when"]["remote"], true);
     for bar in ["toolbar", "tabBar", "statusBar"] {
@@ -197,7 +195,7 @@ fn keys_follow_git_on_each_platform_and_target_the_sidebar() {
         if command.starts_with("page:") || command.starts_with("main:") {
             assert_eq!(paths[0], ".svn/wc.db");
             assert_eq!(paths[1], "*/.svn/wc.db");
-            assert_eq!(item["when"]["remote"], false);
+            assert!(item["when"]["remote"].is_null());
         } else {
             // Standalone CLI commands run in the project root, never a guessed child.
             assert_eq!(paths, &json!([".svn"]));

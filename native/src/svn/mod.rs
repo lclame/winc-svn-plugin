@@ -105,12 +105,16 @@ fn program(name: &str) -> Result<Command> {
 }
 
 pub struct Svn {
+    pub(crate) remote: Option<crate::sidebar::remote::Remote>,
     root: PathBuf,
 }
 
 impl Svn {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self { root, remote: None }
+    }
+    pub(crate) fn workspace(root: PathBuf, remote: Option<crate::sidebar::remote::Remote>) -> Self {
+        Self { root, remote }
     }
 
     pub fn is_versioned_dir(&self) -> bool {
@@ -122,6 +126,10 @@ impl Svn {
     }
 
     fn run_in(&self, cwd: &Path, args: &[&str], input: Option<&str>) -> Result<Vec<u8>> {
+        if let Some(remote) = &self.remote {
+            ensure!(cwd == self.root, t("script.outsideProject"));
+            return remote.svn(args, input);
+        }
         let mut cmd = program("svn")?;
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if *MISSING_LOCALE {
@@ -176,6 +184,9 @@ impl Svn {
 
     /// Validate user-supplied paths before they become SVN targets or editor arguments.
     pub fn local_path(&self, name: &str) -> Result<String> {
+        if let Some(remote) = &self.remote {
+            return remote.relative(name);
+        }
         let path = Path::new(name);
         let relative = if path.is_absolute() {
             path.strip_prefix(&self.root)

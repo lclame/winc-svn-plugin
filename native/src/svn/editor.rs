@@ -61,7 +61,11 @@ impl Svn {
         };
         Ok((
             base,
-            code == Some("D") || !self.root.join(name).try_exists()?,
+            if self.remote.is_some() {
+                matches!(code, Some("D" | "!"))
+            } else {
+                code == Some("D") || !self.root.join(name).try_exists()?
+            },
         ))
     }
 

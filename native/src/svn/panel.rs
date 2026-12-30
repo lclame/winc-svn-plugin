@@ -83,10 +83,23 @@ impl Backend {
                 let rows: Vec<Row> = serde_json::from_value(request["rows"].clone())?;
                 svn.set_checked(&rows, request["checked"].as_bool().unwrap())?;
             }
+            "update" if svn.remote.is_some() => {
+                svn.run(&[
+                    "update",
+                    "--accept",
+                    "postpone",
+                    "--ignore-externals",
+                    "--",
+                    ".",
+                ])?;
+            }
             "folder" => svn.add_folder(&serde_json::from_value(request["row"].clone())?)?,
             "revert" => {
                 let row: Row = serde_json::from_value(request["row"].clone())?;
                 let name = svn.local_path(&row.0)?;
+                if let Some(r) = &svn.remote {
+                    r.validate_targets(std::iter::once((name.as_str(), row.1.as_str())))?;
+                }
                 ensure!(svn.change(&name)? == Some(row), t("panel.stale"));
                 svn.revert(&name)?;
             }
@@ -142,7 +155,26 @@ impl Backend {
         let mut counts = HashMap::new();
         let mut stamps = Vec::new();
         let mut changed = Vec::new();
+        let remote_meta = if let Some(r) = &svn.remote {
+            let names = rows
+                .iter()
+                .filter(|row| !matches!(row.1.as_str(), "!" | "D" | "~"))
+                .map(|row| row.0.as_str());
+            Some(r.metadata(names)?)
+        } else {
+            None
+        };
         for (name, code, _) in &rows {
+            if let Some(meta) = &remote_meta {
+                let (mode, size) = meta.get(name).copied().unwrap_or_default();
+                let file = mode == 0x8000
+                    || (matches!(code.as_str(), "!" | "D") && svn.item("kind", name)? == "file");
+                kinds.push((file, mode == 0x4000));
+                if file && tracked(code) && size <= 2 * 1024 * 1024 {
+                    changed.push(name.clone())
+                }
+                continue;
+            }
             let path = svn.root.join(name);
             let meta = match path.symlink_metadata() {
                 Ok(meta) => Some(meta),
@@ -184,7 +216,12 @@ impl Backend {
         for batch in batches(&changed) {
             // Statistics are optional. A native client may reject a filename.
             if let Ok(patch) = svn.diffs(batch, true) {
-                counts.extend(patch_counts(&patch));
+                for (mut name, count) in patch_counts(&patch) {
+                    if svn.remote.is_some() {
+                        name = name.replace('\\', "/")
+                    }
+                    counts.insert(name, count);
+                }
             }
         }
         self.cache = stamps

@@ -84,22 +84,12 @@ impl History {
             ..Default::default()
         }
     }
-    fn load(
-        &mut self,
-        root: &std::path::Path,
-        limit: usize,
-        more: bool,
-        cancel: &AtomicBool,
-    ) -> Result<()> {
+    fn load(&mut self, svn: Svn, limit: usize, more: bool, cancel: &AtomicBool) -> Result<()> {
         let before = more
             .then(|| self.entries.last().map(|e| e.revision))
             .flatten();
         if !more {
-            self.backend = Some(Backend::new(
-                Svn::new(root.to_owned()),
-                self.target.clone(),
-                limit,
-            ));
+            self.backend = Some(Backend::new(svn, self.target.clone(), limit));
             self.entries.clear();
             self.more = false;
         }
@@ -186,7 +176,7 @@ impl History {
         )
     }
 
-    fn show_diff(&mut self, root: &std::path::Path, index: usize) -> Result<()> {
+    fn show_diff(&mut self, svn: Svn, index: usize) -> Result<()> {
         let rev = self.revision.context(t("script.invalidRevision"))?;
         let entry = self
             .entries
@@ -194,7 +184,7 @@ impl History {
             .find(|e| e.revision == rev)
             .context(t("script.invalidRevision"))?;
         self.loading_path(entry, index)?;
-        match entry.file_versions(&Svn::new(root.to_owned()), index, DIFF_LIMIT)? {
+        match entry.file_versions(&svn, index, DIFF_LIMIT)? {
             FileDiff::Sizes {
                 base,
                 before,
@@ -376,10 +366,12 @@ impl Sidebar {
         } else {
             self.loading()?;
         }
-        self.logs[self.tab - 1].load(&self.root, self.limit, more, &self.cancel)
+        let svn = self.svn();
+        self.logs[self.tab - 1].load(svn, self.limit, more, &self.cancel)
     }
 
     pub(super) fn history_event(&mut self, method: &str, p: &Value) -> Result<bool> {
+        let svn = self.svn();
         let h = &mut self.logs[self.tab - 1];
         let id = p["id"].as_str().unwrap_or_default();
         let value = p["value"].as_str().unwrap_or_default();
@@ -461,7 +453,7 @@ impl Sidebar {
                 if !clicked {
                     return Ok(changed);
                 }
-                h.show_diff(&self.root, index)?;
+                h.show_diff(svn, index)?;
             }
             ("winc/click", "current") => {
                 self.show(2, self.active.clone())?;
