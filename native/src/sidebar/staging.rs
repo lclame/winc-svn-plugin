@@ -68,20 +68,20 @@ impl File {
         }
         actions
     }
-    fn item(&self, native_status: bool) -> Value {
-        let (path, code, _) = &self.row;
+    fn status(&self) -> &str {
+        if self.row.1.trim().is_empty() {
+            "✓"
+        } else {
+            &self.row.1
+        }
+    }
+
+    fn item(&self, prefix_status: bool) -> Value {
+        let path = &self.row.0;
         let (parent, name) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
-        let mark = match code.as_str() {
-            "A" => "added",
-            "M" | "R" => "modified",
-            "D" | "!" => "deleted",
-            "?" => "untracked",
-            "C" | "~" => "conflict",
-            _ => "",
-        };
         let prefix = if self.checked() { "✓ " } else { "" };
-        let status = if native_status && matches!(code.as_str(), "!" | "~" | "R") {
-            format!("{code} ")
+        let status = if prefix_status {
+            format!("{} ", self.status())
         } else {
             String::new()
         };
@@ -90,34 +90,45 @@ impl File {
             tip.push_str(&format!("  +{add} −{del}"));
         }
         json!({"id":format!("file-{}",key(path)),"text":format!("{prefix}{status}{name}"),"detail":parent,
-              "file":name,"tooltip":tip,"mark":if native_status{mark}else{""}})
+              "file":name,"tooltip":tip})
     }
 
-    fn selected_row(&self, width: usize) -> Value {
-        let (path, code, _) = &self.row;
-        let id = key(path);
+    fn row(&self, selected: bool, width: usize) -> Value {
         let item = self.item(false);
-        let mut row =
-            vec![json!({"type":"tree","id":item["id"],"selected":item["id"],"items":[item]})];
-        for action in self.actions() {
-            // Winc assigns at least 160 logical pixels to the tree. Keep the
-            // two controls on the same line at the narrowest sidebar sizes.
-            if width < 288 && action["type"] == "button" {
-                row.push(json!({"type":"link","id":action["id"],"text":"↶"}));
-            } else {
-                row.push(action);
+        let active = selected.then_some(&item["id"]);
+        let mut row = vec![json!({"type":"tree","id":item["id"],"selected":active,"items":[item]})];
+        if selected {
+            for action in self.actions() {
+                // Winc reserves 160 logical pixels for a tree in a row.
+                if width < 288 && action["type"] == "button" {
+                    row.push(json!({"type":"link","id":action["id"],"text":"↶"}));
+                } else {
+                    row.push(action);
+                }
             }
         }
-        let status = if code.trim().is_empty() { "✓" } else { code };
-        row.push(json!({"type":"link","id":format!("status-{id}"),"text":status}));
-        json!({"type":"box","direction":"row","gap":0,"align":"center","children":row})
+        // A native chip uses the theme's ordinary text on every row, including
+        // the active one. Keep the same tree inset and trailing edge throughout.
+        row.push(json!({"type":"button","style":"chip","id":format!("status-{}",key(&self.row.0)),"text":self.status()}));
+        json!({"type":"box","direction":"row","gap":0,"children":row})
     }
 }
 
 impl Group {
-    fn append_rows(&self, rows: &mut Vec<Value>, id: &str, selected: &str, width: usize) {
-        // Native tree items cannot contain buttons. Split only at the active
-        // path so the other items retain their full width and native marks.
+    fn append_rows(
+        &self,
+        rows: &mut Vec<Value>,
+        id: &str,
+        selected: &str,
+        width: usize,
+        dense: bool,
+    ) {
+        if !dense {
+            rows.extend(self.files.iter().map(|f| f.row(f.row.0 == selected, width)));
+            return;
+        }
+        // Winc 0.4 drops nodes after 4096. Use native batches for very large
+        // lists, keeping the status in the label and the active actions visible.
         let append = |rows: &mut Vec<Value>, part: &str, files: &[File]| {
             for (i, chunk) in files.chunks(5000).enumerate() {
                 let items: Vec<_> = chunk.iter().map(|f| f.item(true)).collect();
@@ -126,7 +137,7 @@ impl Group {
         };
         if let Some(index) = self.files.iter().position(|f| f.row.0 == selected) {
             append(rows, "before", &self.files[..index]);
-            rows.push(self.files[index].selected_row(width));
+            rows.push(self.files[index].row(true, width));
             append(rows, "after", &self.files[index + 1..]);
         } else {
             append(rows, "before", &self.files);
@@ -141,7 +152,6 @@ fn key(name: &str) -> String {
     format!("{:x}", h.finish())
 }
 
-#[derive(Default)]
 pub(super) struct Stage {
     data: Changes,
     collapsed: HashSet<String>,
@@ -150,6 +160,20 @@ pub(super) struct Stage {
     pending: Option<(String, Value)>,
     advanced: bool,
     scope: String,
+}
+
+impl Default for Stage {
+    fn default() -> Self {
+        Self {
+            data: Changes::default(),
+            collapsed: HashSet::from([t("panel.untracked").into()]),
+            selected: String::new(),
+            message: String::new(),
+            pending: None,
+            advanced: false,
+            scope: String::new(),
+        }
+    }
 }
 
 impl Stage {
@@ -260,6 +284,14 @@ impl Stage {
         nodes.push(json!({"type":"input","id":"message","multiline":true,"minLines":1,"value":self.message,"placeholder":hint,"tooltip":t("input.message")}));
 
         let mut rows = Vec::new();
+        let visible = self
+            .data
+            .groups
+            .iter()
+            .filter(|g| !self.collapsed.contains(&g.title))
+            .map(|g| g.files.len())
+            .sum::<usize>();
+        let dense = visible * 3 + self.data.groups.len() * 5 > 4000;
         for group in &self.data.groups {
             let id = key(&group.title);
             let collapsed = self.collapsed.contains(&group.title);
@@ -278,7 +310,7 @@ impl Stage {
             if collapsed {
                 continue;
             }
-            group.append_rows(&mut rows, &id, &self.selected, width);
+            group.append_rows(&mut rows, &id, &self.selected, width, dense);
         }
         if rows.is_empty() {
             rows.push(text(t(if self.data.location.is_empty() {
@@ -519,16 +551,16 @@ impl Sidebar {
                         .files()
                         .find(|f| key(&f.row.0) == k)
                         .context(t("panel.stale"))?;
-                    if matches!(op, "reset" | "menu" | "status")
-                        && file.row.0 != self.stage.selected
-                    {
+                    if matches!(op, "reset" | "menu") && file.row.0 != self.stage.selected {
                         return Ok(false);
                     }
                     let action = match (method, op) {
                         ("winc/click", "reset") if file.file && file.row.1 != "?" => "revert",
                         ("winc/click", "file" | "status") if file.file => "select",
                         ("winc/activate", "file") if file.file => "open",
-                        ("winc/click", "file") if file.folder && file.row.1 == "?" => "folder",
+                        ("winc/click", "file" | "status") if file.folder && file.row.1 == "?" => {
+                            "folder"
+                        }
                         ("winc/change", "menu") => {
                             let index = value.as_u64().context("Invalid menu")? as usize;
                             file.menu().get(index).context(t("panel.stale"))?.0

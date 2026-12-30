@@ -665,6 +665,8 @@ fn nested_working_copies_are_selectable_and_plain_folders_have_no_svn_controls()
     std::fs::write(project.join("nested/alpha/in-alpha.txt"), "alpha").unwrap();
     host.send("workspaceChanged", json!({"path":project}));
     let one = host.render();
+    assert!(!one.to_string().contains("in-alpha.txt"));
+    let one = host.click(untracked_fold(&one));
     assert!(one.to_string().contains("in-alpha.txt"));
     repo.svn_at(
         &project,
@@ -677,6 +679,7 @@ fn nested_working_copies_are_selectable_and_plain_folders_have_no_svn_controls()
     assert_eq!(select["options"].as_array().unwrap().len(), 2);
     assert!(node(&many, "message").is_none());
     let beta = host.change("working-copy", json!(0));
+    let beta = host.click(untracked_fold(&beta));
     assert!(beta.to_string().contains("in-beta.txt") && !beta.to_string().contains("in-alpha.txt"));
     host.send(
         "input",
@@ -684,6 +687,7 @@ fn nested_working_copies_are_selectable_and_plain_folders_have_no_svn_controls()
     );
     host.render();
     let alpha = host.change("working-copy", json!(1));
+    let alpha = host.click(untracked_fold(&alpha));
     assert!(
         alpha.to_string().contains("in-alpha.txt") && !alpha.to_string().contains("in-beta.txt")
     );
@@ -1360,6 +1364,11 @@ fn select_file(host: &mut Host, nodes: &Value, path: &str) -> String {
         .as_array()
         .unwrap()
     {
+        let tree = if tree["type"] == "tree" {
+            tree
+        } else {
+            &tree["children"][0]
+        };
         if let Some(item) = tree["items"].as_array().into_iter().flatten().find(|item| {
             let tip = item["tooltip"].as_str().unwrap_or_default();
             tip == path || tip.strip_prefix(path).is_some_and(|v| v.starts_with("  +"))
@@ -1413,7 +1422,23 @@ fn ssh_save_merges_paths_and_reset_requires_review() {
     assert!(!view.to_string().contains("other.txt"));
     assert!(view.to_string().contains(FILE));
     h.send("click", json!({"page":"svn","id":"refresh"}));
+    let refreshed = h.ssh_page(&repo);
+    assert!(!refreshed.to_string().contains("new.txt"));
+    let fold = untracked_fold(&refreshed);
+    h.send("click", json!({"page":"svn","id":fold}));
     assert!(h.ssh_page(&repo).to_string().contains("new.txt"));
+}
+
+fn untracked_fold(view: &Value) -> &str {
+    node(view, "files").unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["children"][0])
+        .find(|title| title.to_string().contains("▸  Untracked files"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
 }
 
 #[test]
@@ -1424,10 +1449,28 @@ fn change_list_scrolls_without_checkboxes_or_pages() {
     }
     let mut h = Host::start(&repo);
     let view = h.render();
+    assert!(!view.to_string().contains("file000.txt"));
+    let expanded = h.click(untracked_fold(&view));
+    assert!(expanded.to_string().contains("file000.txt"));
+    let view = h.click("refresh");
     let list = node(&view, "files").unwrap().to_string();
     assert!(list.contains("file000.txt") && list.contains("file699.txt"));
     assert!(!list.contains("checkbox"));
     assert!(node(&view, "next-files").is_none());
+    assert!(list.contains("status-"));
+    for n in 700..1400 {
+        repo.write(&format!("file{n:03}.txt"), "new");
+    }
+    let large = h.click("refresh");
+    let list = node(&large, "files").unwrap().to_string();
+    assert!(list.contains("? file000.txt") && list.contains("? file1399.txt"));
+    let file = select_file(&mut h, &large, "file1399.txt");
+    let selected = h.render();
+    assert_eq!(
+        node(&selected, &file.replace("file-", "status-")).unwrap()["text"],
+        "?"
+    );
+    assert!(node(&selected, &file.replace("file-", "reset-")).is_none());
 }
 
 #[test]
@@ -1456,13 +1499,15 @@ fn compact_changes_show_paths_and_trailing_status() {
     }
     let file = select_file(&mut h, &nodes, "other.txt");
     let selected = h.render();
-    let status = file.replace("file-", "status-");
-    assert_eq!(node(&selected, &status).unwrap()["text"], "M");
+    assert_eq!(
+        node(&selected, &file.replace("file-", "status-")).unwrap()["text"],
+        "M"
+    );
     assert!(node(&nodes, "commit").unwrap()["compact"] == true);
 }
 
 #[test]
-fn selected_actions_precede_status_at_every_width() {
+fn selected_actions_keep_native_status_at_every_width() {
     let repo = Repo::new();
     repo.write("other.txt", "change");
     repo.write(FILE, "second");
@@ -1470,7 +1515,7 @@ fn selected_actions_precede_status_at_every_width() {
     let nodes = h.render();
     let initial = node(&nodes, "files").unwrap().to_string();
     assert!(!initial.contains("reset-") && !initial.contains("menu-"));
-    assert!(initial.contains("modified"));
+    assert!(!initial.contains("\"mark\""));
     let id = select_file(&mut h, &nodes, "other.txt");
     let mut view = h.render();
     let menu = id.replace("file-", "menu-");
@@ -1488,7 +1533,14 @@ fn selected_actions_precede_status_at_every_width() {
         assert_eq!(parts[0]["type"], "tree");
         assert_eq!(parts[1]["id"], id.replace("file-", "reset-"));
         assert_eq!(parts[2]["id"], menu);
+        assert!(parts[0]["items"][0].get("mark").is_none());
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[3]["style"], "chip");
         assert_eq!(parts[3]["text"], "M");
+        assert_eq!(
+            &parts[3],
+            node(&nodes, &id.replace("file-", "status-")).unwrap()
+        );
         assert_eq!(view.to_string().matches(&menu).count(), 1);
         assert!(!view.to_string().contains("reveal"));
         assert!(list.to_string().contains(FILE));
