@@ -25,7 +25,7 @@ pub struct Entry {
     pub selected: Option<usize>,
 }
 
-fn repository_target(path: &str, peg_rev: u64) -> Result<String> {
+pub(crate) fn repository_target(path: &str, peg_rev: u64) -> Result<String> {
     const ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
         .remove(b'/')
         .remove(b'-')

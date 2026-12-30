@@ -1182,6 +1182,80 @@ impl Host {
 }
 
 #[test]
+fn ssh_incoming_is_pinned_separate_and_read_only() {
+    let repo = Repo::new();
+    let peer = repo.base.join("peer");
+    repo.svn_at(
+        &repo.base,
+        &["checkout", &format!("{}/trunk", repo.url), "peer"],
+    );
+    std::fs::write(peer.join(FILE), "server\n").unwrap();
+    std::fs::write(peer.join("new.txt"), "added\n").unwrap();
+    repo.svn_at(&peer, &["add", "new.txt"]);
+    repo.svn_at(&peer, &["delete", "other.txt"]);
+    repo.svn_at(&peer, &["commit", "-m", "peer"]);
+    repo.write(FILE, "local\n");
+    let mut h = Host::start(&repo);
+    h.switch_to_ssh(&repo);
+    let page = loop {
+        let page = h.ssh_page(&repo);
+        if node(&page, "incoming-count").is_some() {
+            break page;
+        }
+    };
+    assert_eq!(node(&page, "incoming-count").unwrap()["text"], "↓ 3");
+    assert!(node(&page, "incoming-tree-0").is_none());
+    let page = h.click("incoming-fold");
+    let items = node(&page, "incoming-tree-0").unwrap()["items"]
+        .as_array()
+        .unwrap();
+    std::fs::write(peer.join(FILE), "later\n").unwrap();
+    repo.svn_at(&peer, &["commit", "-m", "later"]);
+    for (name, expected) in [
+        (FILE, "server\n"),
+        ("new.txt", "added\n"),
+        ("other.txt", ""),
+    ] {
+        let item = items.iter().find(|item| item["file"] == name).unwrap();
+        assert_eq!(item["text"].as_str().unwrap().contains('⚠'), name == FILE);
+        h.send(
+            "click",
+            json!({"page":"svn","id":"incoming-tree-0","item":item["id"]}),
+        );
+        let diff = h.ssh(&repo, "winc/showDiff");
+        assert_eq!(diff["params"]["left"]["text"], expected);
+        assert_eq!(
+            diff["params"]["right"]["remote"].is_object(),
+            name != "new.txt"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.wc.join(FILE)).unwrap(),
+        "local\n"
+    );
+    assert!(repo.wc.join("other.txt").exists());
+    assert!(!repo.wc.join("new.txt").exists());
+}
+
+#[test]
+fn ssh_incoming_handles_timeout_and_retry() {
+    let repo = Repo::new();
+    let mut h = Host::start(&repo);
+    h.switch_to_ssh(&repo);
+    let request = h.ssh(&repo, "winc/run");
+    assert!(
+        request["params"]["argv"]
+            .to_string()
+            .contains("--show-updates")
+    );
+    h.write_message(json!({"jsonrpc":"2.0","id":request["id"],"result":{"timedOut":true}}));
+    assert_eq!(node(&h.render(), "incoming-count").unwrap()["text"], "↓ ?");
+    h.click("incoming-count");
+    let page = h.ssh_page(&repo);
+    assert!(node(&page, "incoming-count").is_none());
+}
+
+#[test]
 fn ssh_reuses_tabs_diff_history_and_selected_commit() {
     let repo = Repo::new();
     repo.write(FILE, "edited\n");

@@ -182,7 +182,7 @@ impl Group {
 }
 
 // Never interpret a queued click as an index into a newer SVN snapshot.
-fn key(name: &str) -> String {
+pub(super) fn key(name: &str) -> String {
     let mut h = DefaultHasher::new();
     name.hash(&mut h);
     format!("{:x}", h.finish())
@@ -195,6 +195,7 @@ struct FilePick {
 }
 
 pub(super) struct Stage {
+    pub(super) incoming: incoming::Incoming,
     pick: Option<FilePick>,
     data: Changes,
     collapsed: HashSet<String>,
@@ -208,6 +209,7 @@ pub(super) struct Stage {
 impl Default for Stage {
     fn default() -> Self {
         Self {
+            incoming: Default::default(),
             pick: None,
             data: Changes::default(),
             collapsed: HashSet::from([t("panel.untracked").into()]),
@@ -314,6 +316,7 @@ impl Stage {
         ];
         if remote {
             header.push(icon("update", "button.update", "download"));
+            self.incoming.badge(&mut header);
         }
         if width < 480 {
             header.remove(0);
@@ -364,6 +367,10 @@ impl Stage {
                 "panel.clean"
             })))
         }
+        if remote {
+            self.incoming
+                .rows(&mut rows, self.files().map(|f| f.row.0.as_str()));
+        }
         nodes.push(json!({"type":"box","id":"files","grow":true,"gap":0,"children":rows}));
     }
 }
@@ -396,18 +403,7 @@ impl Sidebar {
     }
 
     pub(super) fn finish_scan(&mut self, r: &Value) -> Result<bool> {
-        ensure!(
-            r["code"] == 0
-                && r["timedOut"] != true
-                && r["stdoutTruncated"] != true
-                && r["stderrTruncated"] != true
-                && r["stderr"].as_str().unwrap_or("").trim().is_empty(),
-            t("remote.failed")
-        );
-        let xml = r["stdout"]
-            .as_str()
-            .filter(|v| !v.contains('\u{fffd}'))
-            .context(t("remote.large"))?;
+        let xml = remote::scan_xml(r)?;
         let data = self.backend.as_mut().unwrap().scanned(xml)?;
         let fresh: Changes = serde_json::from_value(data)?;
         if self.stage.data == fresh {
@@ -504,6 +500,9 @@ impl Sidebar {
         if self.stage.confirming() {
             if method == "winc/click" && id == "confirm" {
                 let (_, request) = self.stage.pending.take().unwrap();
+                if matches!(request["op"].as_str(), Some("commit" | "update")) {
+                    self.stage.incoming = Default::default();
+                }
                 if request["op"] == "commit" {
                     let result = self.write_changes(request)?;
                     self.stage.message.clear();
@@ -543,6 +542,25 @@ impl Sidebar {
                     .context(t("panel.stale"))?
                     .0;
             }
+            ("winc/click", "incoming-fold" | "incoming-count") => self.stage.incoming.toggle(),
+            ("winc/click" | "winc/activate", tree) if tree.starts_with("incoming-tree-") => {
+                self.preview = None;
+                if let Some(remote) = &self.remote
+                    && let Some(item) = p["item"].as_str()
+                    && let Err(err) = self.stage.incoming.preview(remote, item, |path| {
+                        self.stage
+                            .files()
+                            .find(|f| f.row.0 == path)
+                            .map(|f| matches!(f.row.1.as_str(), "!" | "D"))
+                    })
+                {
+                    send(
+                        "winc/notify",
+                        json!({"message":err.to_string(),"level":"error"}),
+                    )?;
+                }
+                return Ok(false);
+            }
             ("winc/click", "update")
                 if self.remote.is_some() && !self.stage.data.location.is_empty() =>
             {
@@ -553,6 +571,7 @@ impl Sidebar {
                 show_patch(patch)?;
             }
             ("winc/click", "refresh") => {
+                self.stage.incoming.retry();
                 self.loading()?;
                 self.refresh(true)?;
             }

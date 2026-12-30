@@ -2,7 +2,7 @@
 mod changes;
 mod commands;
 mod editor;
-mod log;
+pub(crate) mod log;
 mod panel;
 #[cfg(test)]
 mod tests;

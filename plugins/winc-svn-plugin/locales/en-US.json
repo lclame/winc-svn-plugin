@@ -1,5 +1,8 @@
 {
   "remote.encoding": "Some characters could not be decoded as UTF-8.\n",
+  "incoming.title": "Incoming Changes",
+  "incoming.warning": "Local changes may conflict on update",
+  "incoming.retry": "Server check failed. Click to retry",
   "remote.failed": "Remote SVN failed. Check the connection, remote svn and working folder.",
   "remote.unknown": "Check remote status and log before retrying. The operation may have taken effect.",
   "remote.review": "Only these paths, non-recursively. Commits use saved content.",

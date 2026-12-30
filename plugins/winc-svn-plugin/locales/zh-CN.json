@@ -1,5 +1,8 @@
 {
   "remote.encoding": "部分字符无法按 UTF-8 解码。\n",
+  "incoming.title": "传入的更改",
+  "incoming.warning": "工作副本也有更改，更新时可能冲突",
+  "incoming.retry": "检查服务器失败，点击重试",
   "remote.failed": "远端 SVN 执行失败，请检查连接、远端 svn 和工作目录。",
   "remote.unknown": "操作结果可能不完整，请先核对远端状态及日志，再决定是否重试。",
   "remote.review": "仅处理以下路径（不递归）。提交使用已保存的内容。",

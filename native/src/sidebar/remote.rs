@@ -11,6 +11,22 @@ static PENDING: Mutex<Option<(u64, mpsc::Sender<Value>)>> = Mutex::new(None);
 pub(super) const STATS_ID: u64 = 1 << 48;
 static SESSION: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn scan_xml(r: &Value) -> Result<&str> {
+    ensure!(
+        r["code"] == 0
+            && r["timedOut"] != true
+            && r["stdoutTruncated"] != true
+            && r["stderrTruncated"] != true
+            && r["stderr"].as_str().unwrap_or("").trim().is_empty(),
+        t("remote.failed")
+    );
+    let xml = r["stdout"]
+        .as_str()
+        .filter(|v| !v.contains('\u{fffd}'))
+        .context(t("remote.large"))?;
+
+    Ok(xml)
+}
 pub(super) fn invalidate() -> u64 {
     let mut pending = PENDING.lock().unwrap();
     let epoch = SESSION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -209,24 +225,22 @@ impl Remote {
         self.background(argv)
     }
 
-    pub fn scan(&self) -> Result<u64> {
-        self.background(
-            [
-                "svn",
-                "--non-interactive",
-                "status",
-                "--xml",
-                "--ignore-externals",
-                "--depth",
-                "infinity",
-                "--",
-                "./.@",
-            ]
-            .map(String::from)
-            .to_vec(),
-        )
+    pub fn scan(&self, show_updates: bool) -> Result<u64> {
+        let mut args = vec![
+            "svn",
+            "--non-interactive",
+            "status",
+            "--xml",
+            "--ignore-externals",
+            "--depth",
+            "infinity",
+        ];
+        if show_updates {
+            args.push("--show-updates");
+        }
+        args.extend(["--", "./.@"]);
+        self.background(args.into_iter().map(String::from).collect())
     }
-
     fn background(&self, argv: Vec<String>) -> Result<u64> {
         let id = STATS_ID + NEXT.fetch_add(1, Ordering::Relaxed);
         let body=json!({"jsonrpc":"2.0","method":"winc/run","id":id,

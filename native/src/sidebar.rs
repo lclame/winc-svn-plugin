@@ -1,5 +1,6 @@
 //! One Winc main process per editor window. Only this loop mutates the working copy.
 mod history;
+mod incoming;
 pub(crate) mod remote;
 mod splitter;
 mod staging;
@@ -115,6 +116,7 @@ pub fn run() -> Result<()> {
     loop {
         // A double click opens the file without leaving an unwanted diff behind.
         let scan = if page.can_scan() { page.scan_at } else { None };
+        let incoming = page.can_scan().then(|| page.stage.incoming.deadline());
         let deadline = page
             .preview
             .as_ref()
@@ -132,15 +134,20 @@ pub fn run() -> Result<()> {
             })
             .into_iter()
             .chain(scan)
+            .chain(incoming)
             .min();
         let message = if let Some(deadline) = deadline {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(msg) => msg,
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
+                    if incoming == Some(deadline) {
+                        page.stage.incoming.start(page.remote.as_ref().unwrap());
+                        continue;
+                    }
                     if scan == Some(deadline) {
                         page.next_scan();
-                        page.scan_id = page.remote.as_ref().unwrap().scan().ok();
+                        page.scan_id = page.remote.as_ref().unwrap().scan(false).ok();
                         continue;
                     }
                     if page.splitter.deadline() == Some(deadline) {
@@ -169,7 +176,15 @@ pub fn run() -> Result<()> {
         page.cancel = cancel;
         let Some(msg) = message? else { break };
         if msg["method"].is_null() && msg["id"].as_u64().is_some_and(|id| id >= remote::STATS_ID) {
-            if page.scan_id.is_some_and(|id| msg["id"] == id) {
+            if page.stage.incoming.matches(&msg) {
+                let changed = page
+                    .stage
+                    .incoming
+                    .finish(page.remote.as_ref().unwrap(), &msg["result"]);
+                if changed && page.can_scan() {
+                    render(page.nodes())?;
+                }
+            } else if page.scan_id.is_some_and(|id| msg["id"] == id) {
                 page.scan_id = None;
                 if page.can_scan() {
                     match page.finish_scan(&msg["result"]) {
@@ -372,6 +387,7 @@ impl Sidebar {
                 if p["host"] != r.host {
                     return Ok(false);
                 }
+                self.stage.incoming = Default::default();
                 r.epoch = self.epoch;
                 r.clear_snapshots();
                 let lost = p["state"] != "connected";
