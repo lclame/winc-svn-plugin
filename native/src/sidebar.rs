@@ -62,6 +62,7 @@ pub fn run() -> Result<()> {
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
         let mut epoch = 0;
+        let mut refresh_pending: Option<Arc<AtomicBool>> = None;
         let mut host = Value::Null;
         let mut cancel = Arc::new(AtomicBool::new(false));
         loop {
@@ -105,7 +106,23 @@ pub fn run() -> Result<()> {
                 cancel = Arc::new(AtomicBool::new(false));
             }
             // Keep reading RPC replies while the sidebar processes queued UI events.
-            if tx.send((msg, cancel.clone(), epoch)).is_err() || done {
+            // A save may also trigger a burst of watcher notifications. Keep
+            // just the latest queued refresh, never skip a user command.
+            let stale = if host.is_string()
+                && matches!(&msg,Ok(Some(m)) if matches!(m["method"].as_str(),Some("winc/documentSaved"|"winc/filesChanged")))
+            {
+                let flag = Arc::new(AtomicBool::new(false));
+                if let Some(old) = refresh_pending.replace(flag.clone()) {
+                    old.store(true, Ordering::Release);
+                }
+                Some(flag)
+            } else {
+                if matches!(&msg,Ok(Some(m)) if m["method"].is_string()) {
+                    refresh_pending = None;
+                }
+                None
+            };
+            if tx.send((msg, cancel.clone(), epoch, stale)).is_err() || done {
                 remote::invalidate();
                 break;
             }
@@ -120,7 +137,15 @@ pub fn run() -> Result<()> {
             .map(|(at, _)| *at)
             .into_iter()
             .chain(page.splitter.deadline())
-            .min();
+            .min()
+            .or_else(|| {
+                (page.open
+                    && page.tab == 0
+                    && !page.stage.confirming()
+                    && page.error.is_empty()
+                    && page.backend.as_ref().is_some_and(Backend::has_stats))
+                .then(|| Instant::now() + std::time::Duration::from_millis(100))
+            });
         let message = if let Some(deadline) = deadline {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(msg) => msg,
@@ -128,6 +153,10 @@ pub fn run() -> Result<()> {
                 Err(RecvTimeoutError::Timeout) => {
                     if page.splitter.deadline() == Some(deadline) {
                         page.splitter.expire_hover()?;
+                        continue;
+                    }
+                    if page.preview.is_none() {
+                        page.backend.as_mut().unwrap().start_stats();
                         continue;
                     }
                     let (_, row) = page.preview.take().unwrap();
@@ -143,10 +172,17 @@ pub fn run() -> Result<()> {
         } else {
             rx.recv()?
         };
-        let (message, cancel, epoch) = message;
+        let (message, cancel, epoch, stale) = message;
+        if stale.is_some_and(|s| s.load(Ordering::Acquire)) {
+            continue;
+        }
         page.epoch = epoch;
         page.cancel = cancel;
         let Some(msg) = message? else { break };
+        if msg["method"].is_null() && msg["id"].as_u64().is_some_and(|id| id >= remote::STATS_ID) {
+            page.fill_stats(&msg)?;
+            continue;
+        }
         if let Some(err) = msg["error"]["message"].as_str() {
             send("winc/notify", json!({"message":err,"level":"error"}))?;
             continue;
@@ -309,6 +345,7 @@ impl Sidebar {
                     return Ok(false);
                 }
                 r.epoch = self.epoch;
+                r.clear_snapshots();
                 let lost = p["state"] != "connected";
                 self.stage.cancel();
                 self.info = Value::Null;

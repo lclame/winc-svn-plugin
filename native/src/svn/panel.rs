@@ -47,6 +47,9 @@ pub struct Backend {
     log: Log,
     rows: Vec<Row>,
     cache: HashMap<String, (Stamp, Option<Counts>)>,
+    remote_counts: HashMap<String, (String, Option<Counts>)>,
+    pending_stats: Vec<String>,
+    inflight: Option<(u64, Vec<String>)>,
     approval: Option<(Scope, String, String)>,
 }
 
@@ -59,6 +62,9 @@ impl Backend {
             log: Log::default(),
             rows: Vec::new(),
             cache: HashMap::new(),
+            remote_counts: Default::default(),
+            pending_stats: Vec::new(),
+            inflight: None,
             approval: None,
         }
     }
@@ -138,7 +144,74 @@ impl Backend {
         self.refresh()
     }
 
+    pub fn has_stats(&self) -> bool {
+        self.inflight.is_none() && !self.pending_stats.is_empty()
+    }
+
+    // A batch runs only when the event queue is idle. Never replace the
+    // displayed rows or touch approval state when statistics arrive.
+    pub fn start_stats(&mut self) {
+        let n = batches(&self.pending_stats)
+            .next()
+            .map_or(0, |b| b.len().min(100));
+        let names: Vec<_> = self.pending_stats.drain(..n).collect();
+        if let Some(remote) = &self.svn.remote
+            && let Ok(id) = remote.request_stats(&names)
+        {
+            self.inflight = Some((id, names));
+        } else {
+            for n in names {
+                self.remote_counts.remove(&n);
+            }
+        }
+    }
+
+    pub fn finish_stats(&mut self, msg: &Value) -> HashMap<String, Counts> {
+        let mut result = HashMap::new();
+        if !self
+            .inflight
+            .as_ref()
+            .is_some_and(|(id, _)| msg["id"] == *id)
+        {
+            return result;
+        }
+        let (_, names) = self.inflight.take().unwrap();
+        let r = &msg["result"];
+        // Only the ASCII hunk markers are used. Never display lossy source text.
+        if r["code"] == 0
+            && r["timedOut"] != true
+            && r["stdoutTruncated"] != true
+            && r["stderrTruncated"] != true
+            && let Some(patch) = r["stdout"].as_str()
+        {
+            let counts: HashMap<_, _> = patch_counts(patch.as_bytes())
+                .into_iter()
+                .map(|(p, c)| (p.replace('\\', "/"), c))
+                .collect();
+            for name in names {
+                let value = counts.get(&name).copied();
+                if let Some(entry) = self.remote_counts.get_mut(&name) {
+                    entry.1 = value;
+                }
+                if let Some(c) = value {
+                    result.insert(name, c);
+                }
+            }
+        } else {
+            for name in names {
+                self.remote_counts.remove(&name);
+            }
+        }
+        result
+    }
+
     fn refresh(&mut self) -> Result<Value> {
+        if let Some((_, names)) = self.inflight.take() {
+            self.pending_stats.extend(names);
+        }
+        for name in self.pending_stats.drain(..) {
+            self.remote_counts.remove(&name);
+        }
         let svn = &self.svn;
         let xml = svn.xml(&["info", "--xml", "--", "."])?;
         let info = Document::parse(&xml)?;
@@ -149,7 +222,9 @@ impl Backend {
         let revision = entry.attribute("revision").unwrap_or("?");
         let url = child_text(entry, "relative-url");
         let location = format!("{}  ·  r{revision}", unquote(url)?);
-        let mut rows = svn.changes(".")?;
+        let mut revisions = HashMap::new();
+        let mut rows = svn.changes_with_revisions(".", &mut revisions)?;
+        let mut old_counts = std::mem::take(&mut self.remote_counts);
         rows.sort_by_cached_key(|(path, code, _)| (code == "?", path.to_lowercase()));
         let mut kinds = Vec::new();
         let mut counts = HashMap::new();
@@ -166,12 +241,25 @@ impl Backend {
         };
         for (name, code, _) in &rows {
             if let Some(meta) = &remote_meta {
-                let (mode, size) = meta.get(name).copied().unwrap_or_default();
+                let (mode, size) = meta.get(name).map(|m| (m.0, m.1)).unwrap_or_default();
                 let file = mode == 0x8000
                     || (matches!(code.as_str(), "!" | "D") && svn.item("kind", name)? == "file");
                 kinds.push((file, mode == 0x4000));
                 if file && tracked(code) && size <= 2 * 1024 * 1024 {
-                    changed.push(name.clone())
+                    if let (Some(m), Some(rev)) = (meta.get(name), revisions.get(name)) {
+                        let stamp = format!("{code}:{revision}:{rev}:{size}:{}", m.2);
+                        if let Some((old, value)) = old_counts.remove(name)
+                            && old == stamp
+                        {
+                            if let Some(c) = value {
+                                counts.insert(name.clone(), c);
+                            }
+                            self.remote_counts.insert(name.clone(), (stamp, value));
+                            continue;
+                        }
+                        self.remote_counts.insert(name.clone(), (stamp, None));
+                    }
+                    self.pending_stats.push(name.clone())
                 }
                 continue;
             }

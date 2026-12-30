@@ -240,6 +240,32 @@ impl Stage {
 }
 
 impl Sidebar {
+    pub(super) fn fill_stats(&mut self, msg: &Value) -> Result<()> {
+        let Some(backend) = self.backend.as_mut() else {
+            return Ok(());
+        };
+        let values = backend.finish_stats(msg);
+        if values.is_empty() {
+            return Ok(());
+        }
+        for file in self.stage.data.groups.iter_mut().flat_map(|g| &mut g.files) {
+            if let Some(c) = values.get(&file.row.0) {
+                file.counts = Some(*c);
+            }
+        }
+        if self.open
+            && self.tab == 0
+            && !self.stage.confirming()
+            && let Some(node) = self.nodes().into_iter().find(|n| n["id"] == "files")
+        {
+            send(
+                "winc/update",
+                json!({"page":"svn","id":"files","node":node}),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn refresh(&mut self, force: bool) -> Result<()> {
         let data = self
             .request(json!({"op":"refresh","force":force}))
@@ -426,7 +452,12 @@ impl Sidebar {
         match action {
             "select" if !double => {
                 self.preview = Some((
-                    std::time::Instant::now() + std::time::Duration::from_millis(260),
+                    std::time::Instant::now()
+                        + std::time::Duration::from_millis(if self.remote.is_some() {
+                            160
+                        } else {
+                            260
+                        }),
                     row,
                 ));
             }
@@ -439,23 +470,11 @@ impl Sidebar {
             }
             "history" => self.show(2, Some(path))?,
             "compare" => {
-                let (base, right) = match svn.compare_sides(&path, Some(&row.1), "BASE") {
-                    Ok((base, absent)) => (
-                        base,
-                        if absent {
-                            json!({"text":"","title":path})
-                        } else {
-                            file
-                        },
-                    ),
-                    Err(err)
-                        if err.is::<remote::LossyCat>() && !matches!(row.1.as_str(), "D" | "!") =>
-                    {
-                        let remote = self.remote.as_ref().context(t("remote.failed"))?;
-                        // Keep the working side attached to Winc’s SSH buffer and save path.
-                        (remote.decoded_base(&path)?.into_bytes(), file)
-                    }
-                    Err(err) => return Err(err),
+                let (base, absent) = svn.compare_sides(&path, Some(&row.1), "BASE")?;
+                let right = if absent {
+                    json!({"text":"","title":path})
+                } else {
+                    file
                 };
                 if base.len() < DIFF_LIMIT
                     && let Ok(text) = std::str::from_utf8(&base)

@@ -56,6 +56,11 @@ impl Svn {
     ) -> Result<(Vec<u8>, bool)> {
         let base = if revision == "BASE" && matches!(code, Some("A" | "?")) {
             Vec::new()
+        } else if revision == "BASE"
+            && let Some(r) = &self.remote
+            && !matches!(code, Some("D" | "!"))
+        {
+            r.snapshot(revision, &peg(name))?
         } else {
             self.run(&["cat", "-r", revision, "--", &peg(name)])?
         };

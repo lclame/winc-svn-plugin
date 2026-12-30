@@ -1133,15 +1133,16 @@ impl Host {
                     }
                 }
             } else if args[0] == "stat" {
-                assert_eq!(args[1..3], ["--format=%f:%s:%n", "--"]);
+                assert_eq!(args[1..3], ["--format=%f:%s:%y|%z|%i|%n", "--"]);
                 args[3..]
                     .iter()
                     .map(|path| {
                         let meta = repo.wc.join(path).symlink_metadata().unwrap();
                         format!(
-                            "{}:{}:{path}\n",
+                            "{}:{}:{:?}|z|i|{path}\n",
                             if meta.is_dir() { "41ed" } else { "81a4" },
-                            meta.len()
+                            meta.len(),
+                            meta.modified().unwrap()
                         )
                     })
                     .collect::<String>()
@@ -1314,6 +1315,17 @@ fn ssh_log_and_file_history_decode_gbk_at_pinned_revisions() {
         let item = &node(&page, "paths").unwrap()["items"][0]["id"];
         h.click_path(item);
         let diff = h.ssh(&repo, "winc/showDiff");
+        h.ssh_page(&repo);
+        h.click_path(item);
+        h.expect_path_spinner(item);
+        let repeat = h
+            .out
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            repeat["method"], "winc/showDiff",
+            "cached history should need no RPC"
+        );
         for (side, rev, text) in [("left", "r3", "中文\n"), ("right", "r4", "中文改\n")] {
             let value = &diff["params"][side];
             assert_eq!(value["text"], text);
@@ -1321,6 +1333,24 @@ fn ssh_log_and_file_history_decode_gbk_at_pinned_revisions() {
             assert!(value.get("remote").is_none());
         }
     }
+}
+
+#[test]
+fn ssh_deferred_stats_reuse_and_same_size_edit() {
+    let repo = Repo::new();
+    repo.write("other.txt", "aaaa\n");
+    let mut h = Host::start(&repo);
+    let first = h.switch_to_ssh(&repo);
+    assert!(!first.to_string().contains("  +1"));
+    let stats = h.ssh(&repo, "winc/update");
+    assert_eq!(stats["params"]["id"], "files");
+    assert!(stats.to_string().contains("  +1"));
+    h.send("click", json!({"page":"svn","id":"refresh"}));
+    assert!(h.ssh_page(&repo).to_string().contains("  +1"));
+    repo.write("other.txt", "a\naa\n");
+    h.send("click", json!({"page":"svn","id":"refresh"}));
+    assert!(!h.ssh_page(&repo).to_string().contains("  +1"));
+    assert!(h.ssh(&repo, "winc/update").to_string().contains("  +2"));
 }
 
 #[test]

@@ -71,7 +71,7 @@ fn scoped_process_permissions_and_command_safety() {
         json!([
             {"kind":"process","command":helper,"args":["svn"]},
             {"kind":"process","command":"svn"},
-            {"kind":"process","command":"stat","args":["--format=%f:%s:%n","--"]},
+            {"kind":"process","command":"stat","args":["--format=%f:%s:%y|%z|%i|%n","--"]},
             {"kind":"process","command":"python3","args":["-I","-S","-c",include_str!("../src/sidebar/remote.rs").replace("\r\n","\n").split_once("GBK_PREVIEW: &str = r#\"").unwrap().1.split_once("\"#;").unwrap().0]},
             "file"
         ])

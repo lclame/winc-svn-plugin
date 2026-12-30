@@ -50,6 +50,14 @@ fn normalized(name: &str) -> String {
 
 impl Svn {
     pub(super) fn changes(&self, target: &str) -> Result<Vec<Row>> {
+        self.changes_with_revisions(target, &mut Default::default())
+    }
+
+    pub(super) fn changes_with_revisions(
+        &self,
+        target: &str,
+        revisions: &mut std::collections::HashMap<String, String>,
+    ) -> Result<Vec<Row>> {
         let depth = if target == "." { "infinity" } else { "empty" };
         let xml = self.xml(&[
             "status",
@@ -96,7 +104,11 @@ impl Svn {
                     {
                         let name = entry.attribute("path").context("Missing entry path")?;
                         if let Some(remote) = &self.remote {
-                            remote.relative(name)?
+                            let name = remote.relative(name)?;
+                            if let Some(rev) = wc.attribute("revision") {
+                                revisions.insert(name.clone(), rev.into());
+                            }
+                            name
                         } else {
                             normalized(name)
                         }

@@ -5,8 +5,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
-pub(crate) const FORMAT: &str = "--format=%f:%s:%n";
+pub(crate) const FORMAT: &str = "--format=%f:%s:%y|%z|%i|%n";
 static PENDING: Mutex<Option<(u64, mpsc::Sender<Value>)>> = Mutex::new(None);
+// Keep background replies (including errors) separate from foreground RPCs.
+pub(super) const STATS_ID: u64 = 1 << 48;
 static SESSION: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn invalidate() -> u64 {
@@ -33,10 +35,10 @@ pub(crate) struct Remote {
     pub host: String,
     pub root: String,
     pub epoch: u64,
+    snapshots: Arc<Mutex<std::collections::VecDeque<(String, Vec<u8>)>>>,
 }
 
-// Winc decodes process stdout as UTF-8. Retry lossy BASE and fixed-revision
-// reads on the host. The manifest pins the entire isolated script.
+// Winc decodes process stdout as UTF-8. The manifest pins the entire decoder.
 #[derive(Debug)]
 pub(super) struct LossyCat;
 impl std::fmt::Display for LossyCat {
@@ -49,9 +51,88 @@ impl std::error::Error for LossyCat {}
 const GBK_PREVIEW: &str = r#"exec("import os,sys,stat,subprocess,re\nrev,p=sys.stdin.buffer.read().decode('utf8').split('\\n',1)\nif rev=='BASE':\n parts=p.split('/')\n if any(x in ('','.','..','.svn') for x in parts): sys.exit('Invalid path')\n for x in parts[:-1]:\n  fd=os.open(x,os.O_DIRECTORY|os.O_NOFOLLOW)\n  os.fchdir(fd)\n  os.close(fd)\n if not stat.S_ISREG(os.lstat(parts[-1]).st_mode): sys.exit('Not a regular file')\n p='./'+parts[-1]+'@'\nelif not (re.fullmatch('[0-9]+',rev) and p.startswith('^/') and p.endswith('@'+rev) and not any(x in p for x in '\\r\\n\\0')):\n sys.exit('Invalid repository revision')\ndef text(b):\n if len(b)>1048576 or b'\\0' in b: sys.exit('Binary or oversized file')\n try: return b.decode('utf8')\n except UnicodeDecodeError: return b.decode('gbk')\nwith subprocess.Popen(['svn','--non-interactive','cat','-r',rev,'--',p],stdout=subprocess.PIPE) as proc:\n content=text(proc.stdout.read(1048577))\n if proc.wait(): sys.exit('svn cat failed')\nsys.stdout.buffer.write(content.encode('utf8'))")"#;
 
 impl Remote {
-    pub fn decoded_base(&self, path: &str) -> Result<String> {
-        let path = self.relative(path)?;
-        self.decoded_cat("BASE", &path)
+    pub fn clear_snapshots(&self) {
+        self.snapshots.lock().unwrap().clear();
+    }
+
+    // Only cache read-only snapshots. BASE is keyed by the pristine checksum,
+    // so an update outside Winc can't silently reuse the old comparison.
+    pub fn snapshot(&self, revision: &str, target: &str) -> Result<Vec<u8>> {
+        let base = revision == "BASE";
+        let key = if base {
+            let xml = self.run(
+                vec!["svn", "--non-interactive", "info", "--xml", "--", target],
+                "",
+                false,
+            )?;
+            roxmltree::Document::parse(&xml)?
+                .descendants()
+                .find(|n| n.has_tag_name("checksum"))
+                .and_then(|n| n.text())
+                .map(|sum| format!("{target}:{sum}"))
+        } else {
+            Some(target.to_owned())
+        };
+        if let Some(k) = &key {
+            let cache = self.snapshots.lock().unwrap();
+            if let Some((_, data)) = cache.iter().find(|(name, _)| name == k) {
+                return Ok(data.clone());
+            }
+        }
+        let path = if base {
+            target
+                .strip_prefix("./")
+                .and_then(|p| p.strip_suffix('@'))
+                .context(t("script.invalidLogPath"))?
+        } else {
+            target
+        };
+        let read = || {
+            self.run(
+                vec![
+                    "svn",
+                    "--non-interactive",
+                    "cat",
+                    "-r",
+                    revision,
+                    "--",
+                    target,
+                ],
+                "",
+                false,
+            )
+        };
+        let decode = || self.decoded_cat(revision, path);
+        // Prefer a single strict decode for source files. UTF-8 still works
+        // on hosts with no Python interpreter.
+        let source = matches!(
+            path.rsplit_once('.')
+                .map(|(_, s)| s.split('@').next().unwrap().to_ascii_lowercase())
+                .as_deref(),
+            Some("c" | "cpp" | "h" | "hpp" | "cc")
+        );
+        let text = if source {
+            decode().or_else(|_| read())?
+        } else {
+            match read() {
+                Err(e) if e.is::<LossyCat>() => decode()?,
+                other => other?,
+            }
+        };
+        let bytes = text.into_bytes();
+        if let Some(k) = key
+            && bytes.len() <= DIFF_LIMIT
+            && SESSION.load(Ordering::SeqCst) == self.epoch
+        {
+            let mut cache = self.snapshots.lock().unwrap();
+            while cache.len() >= 32
+                || cache.iter().map(|(_, v)| v.len()).sum::<usize>() + bytes.len() > 8 * DIFF_LIMIT
+            {
+                cache.pop_front();
+            }
+            cache.push_back((k, bytes.clone()));
+        }
+        Ok(bytes)
     }
 
     fn decoded_cat(&self, revision: &str, target: &str) -> Result<String> {
@@ -74,6 +155,7 @@ impl Remote {
             host: host.into(),
             root: root.into(),
             epoch,
+            snapshots: Default::default(),
         })
     }
     pub fn relative(&self, path: &str) -> Result<String> {
@@ -105,6 +187,41 @@ impl Remote {
         }
         self.relative(r["path"].as_str()?).ok()
     }
+    // Statistics return to the event queue with a distinct id, so a user
+    // action can issue a foreground RPC while this read is still in flight.
+    pub fn request_stats(&self, names: &[String]) -> Result<u64> {
+        let mut argv = vec![
+            "svn",
+            "--non-interactive",
+            "diff",
+            "--internal-diff",
+            "--depth",
+            "empty",
+            "--ignore-properties",
+            "--",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+        for name in names {
+            argv.push(format!("./{}", self.relative(name)?));
+        }
+        let id = STATS_ID + NEXT.fetch_add(1, Ordering::Relaxed);
+        let body=json!({"jsonrpc":"2.0","method":"winc/run","id":id,
+            "params":{"cwd":{"remote":{"host":self.host,"path":self.root}},"argv":argv,"stdin":"","timeout":60}}).to_string();
+        ensure!(
+            body.len() <= DIFF_LIMIT && argv.len() <= 1024,
+            t("sidebar.tooLarge")
+        );
+        let _guard = PENDING.lock().unwrap();
+        ensure!(
+            SESSION.load(Ordering::SeqCst) == self.epoch,
+            t("remote.failed")
+        );
+        frame(body)?;
+        Ok(id)
+    }
+
     fn run(&self, argv: Vec<&str>, stdin: &str, write: bool) -> Result<String> {
         ensure!(
             argv.len() <= 1024 && stdin.len() <= 512 * 1024,
@@ -176,20 +293,18 @@ impl Remote {
             args[0],
             "add" | "delete" | "revert" | "commit" | "changelist" | "update" | "resolve"
         );
-        let mut argv = vec!["svn", "--non-interactive"];
-        argv.extend_from_slice(args);
-        let result = self.run(argv, input.unwrap_or(""), write);
-        // Keep the exact operative and peg revisions chosen by file_versions,
-        // including copy sources and paths no longer in the working copy.
-        if let Err(err) = &result
-            && err.is::<LossyCat>()
-            && let ["cat", "-r", rev, "--", target] = args
+        if write {
+            self.clear_snapshots();
+        }
+        if let ["cat", "-r", rev, "--", target] = args
             && target.starts_with("^/")
             && rev.parse::<u64>().is_ok()
         {
-            return Ok(self.decoded_cat(rev, target)?.into_bytes());
+            return self.snapshot(rev, target);
         }
-        Ok(result?.into_bytes())
+        let mut argv = vec!["svn", "--non-interactive"];
+        argv.extend_from_slice(args);
+        Ok(self.run(argv, input.unwrap_or(""), write)?.into_bytes())
     }
 
     pub fn validate_targets<'a>(
@@ -218,7 +333,7 @@ impl Remote {
     pub fn metadata<'a>(
         &self,
         names: impl Iterator<Item = &'a str>,
-    ) -> Result<HashMap<String, (u32, u64)>> {
+    ) -> Result<HashMap<String, (u32, u64, String)>> {
         let mut paths = BTreeSet::new();
         let mut parents = BTreeSet::new();
         for name in names {
@@ -238,21 +353,29 @@ impl Remote {
         }
         let paths: Vec<_> = paths.into_iter().collect();
         let mut result = HashMap::new();
-        for chunk in paths.chunks(500) {
+        for chunk in paths.chunks(900) {
             let mut argv = vec!["stat", FORMAT, "--"];
             argv.extend(chunk.iter().map(String::as_str));
             let output = self.run(argv, "", false)?;
             let mut lines = output.lines();
             for target in chunk {
-                let mut fields = lines.next().context(t("panel.stale"))?.splitn(3, ':');
+                let line = lines.next().context(t("panel.stale"))?;
+                let mut parts = line.splitn(4, '|');
+                let mut fields = parts.next().unwrap().splitn(3, ':');
                 let mode = u32::from_str_radix(fields.next().unwrap(), 16)? & 0xf000;
                 let size = fields.next().context(t("panel.stale"))?.parse()?;
+                let stamp = format!(
+                    "{}|{}|{}",
+                    fields.next().context(t("panel.stale"))?,
+                    parts.next().context(t("panel.stale"))?,
+                    parts.next().context(t("panel.stale"))?
+                );
                 ensure!(
-                    fields.next() == Some(target.as_str()),
+                    parts.next() == Some(target.as_str()),
                     "{}",
                     t("panel.stale")
                 );
-                result.insert(target[2..].to_owned(), (mode, size));
+                result.insert(target[2..].to_owned(), (mode, size, stamp));
             }
             ensure!(lines.next().is_none(), "{}", t("panel.stale"));
         }
