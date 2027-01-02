@@ -53,6 +53,13 @@ impl Svn {
         self.changes_with_revisions(target, &mut Default::default())
     }
 
+    pub(crate) fn mark_rows(&self, xml: Option<&str>) -> Result<Vec<Row>> {
+        match xml {
+            Some(xml) => self.parse_status(xml, &mut std::collections::HashMap::new()),
+            None => self.changes("."),
+        }
+    }
+
     pub(super) fn changes_with_revisions(
         &self,
         target: &str,
@@ -339,6 +346,142 @@ impl Svn {
         }
         ensure!(!chosen.is_empty(), t("script.nothingToCommit"));
         Ok(chosen.into_iter().collect())
+    }
+
+    /// Return deterministic property snapshots for a read-only native comparison.
+    pub(crate) fn property_sides(&self, name: &str, code: &str) -> Result<[String; 2]> {
+        let name = self.local_path(name)?;
+        let target = peg(&name);
+        let read = |base: bool| -> Result<String> {
+            let mut args = vec!["proplist", "--xml", "--verbose", "--depth", "empty"];
+            if base {
+                args.extend(["-r", "BASE"]);
+            }
+            args.extend(["--", &target]);
+            let xml = self.xml(&args)?;
+            let doc = Document::parse(&xml)?;
+            let mut properties = std::collections::BTreeMap::new();
+            for p in doc.descendants().filter(|n| n.has_tag_name("property")) {
+                let name = p.attribute("name").context(t("panel.stale"))?;
+                let value = p.text().unwrap_or_default();
+                let text = if p.attribute("encoding") == Some("base64") {
+                    serde_json::json!({"encoding":"base64","value":value})
+                } else {
+                    serde_json::json!(value)
+                };
+                properties.insert(name, text);
+            }
+            Ok(serde_json::to_string_pretty(&properties)?)
+        };
+        let before = if code == "A" {
+            "{}".into()
+        } else {
+            read(true)?
+        };
+        let after = if matches!(code, "D" | "!") {
+            "{}".into()
+        } else {
+            read(false)?
+        };
+        Ok([before, after])
+    }
+
+    /// Guard a displayed confirmation against subsequent saved edits and property
+    /// changes. Only the selected paths are inspected; never walk the whole WC.
+    /// Remote stamps use the existing GNU stat protocol, not a new executable.
+    pub(super) fn review_stamp(&self, scope: &Scope) -> Result<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::io::Read;
+        fn node_stamp(node: roxmltree::Node) -> u64 {
+            let mut h = DefaultHasher::new();
+            node.tag_name().name().hash(&mut h);
+            let mut attrs: Vec<_> = node.attributes().map(|a| (a.name(), a.value())).collect();
+            attrs.sort_unstable();
+            attrs.hash(&mut h);
+            let mut children: Vec<_> = node
+                .children()
+                .filter(|n| n.is_element())
+                .map(node_stamp)
+                .collect();
+            if children.is_empty() {
+                // Preserve property values exactly, even trailing whitespace.
+                node.text().hash(&mut h);
+            } else {
+                children.sort_unstable();
+                children.hash(&mut h);
+            }
+            h.finish()
+        }
+        let mut hash = DefaultHasher::new();
+        scope.hash(&mut hash);
+        let mut versioned = Vec::new();
+        let mut properties = Vec::new();
+        let mut present = Vec::new();
+        for (name, code) in scope {
+            let name = self.local_path(name)?;
+            if code != "?" {
+                versioned.push(peg(&name));
+            }
+            if !matches!(code.as_str(), "?" | "D" | "!" | "~") {
+                properties.push(peg(&name));
+            }
+            if !matches!(code.as_str(), "D" | "!" | "~") {
+                present.push(name);
+            }
+        }
+        // XML contains each target's working revision and property values,
+        // including base64-encoded properties. It catches property-only edits.
+        for (args, paths) in [
+            (&["info", "--xml", "--depth", "empty"][..], &versioned),
+            (
+                &["proplist", "--xml", "--verbose", "--depth", "empty"][..],
+                &properties,
+            ),
+        ] {
+            for batch in batches(paths) {
+                let mut argv = args.to_vec();
+                argv.push("--");
+                argv.extend(batch.iter().map(String::as_str));
+                // SVN's XML attribute and property order can differ between
+                // processes. Only semantic changes should invalidate approval.
+                let xml = self.xml(&argv)?;
+                node_stamp(Document::parse(&xml)?.root_element()).hash(&mut hash);
+            }
+        }
+        if let Some(remote) = &self.remote {
+            let meta = remote.metadata(present.iter().map(String::as_str))?;
+            for name in present {
+                if name != "." {
+                    // Do not include unrelated ancestor timestamps from the stat batch.
+                    let details = meta.get(&name).context(t("panel.stale"))?;
+                    ensure!(
+                        matches!(details.0, 0x4000 | 0x8000),
+                        t("script.regularFile")
+                    );
+                    details.hash(&mut hash);
+                }
+            }
+        } else {
+            for name in present {
+                let path = self.root.join(&name);
+                let meta = fs::symlink_metadata(&path)?;
+                ensure!(meta.is_file() || meta.is_dir(), t("script.regularFile"));
+                if meta.is_file() {
+                    // Stream local bytes so a same-size edit (even on Windows)
+                    // cannot pass simply because its mtime has coarse resolution.
+                    let mut file = fs::File::open(path)?;
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let n = file.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        hash.write(&buf[..n]);
+                    }
+                }
+            }
+        }
+        Ok(hash.finish())
     }
 
     pub(super) fn commit(&self, scope: Scope, message: &str) -> Result<Vec<u8>> {

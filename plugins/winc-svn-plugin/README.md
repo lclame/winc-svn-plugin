@@ -22,6 +22,14 @@ Open the local working copy root containing `.svn`. The toolbar has Changes, Dif
 
 To start a new working copy, use **Check out repository** and enter the URL, parent folder and an unused folder name. Winc opens the new working copy on success. For private repositories, first run **Authenticate with repository** in the terminal. SVN manages its own authentication cache and certificate checks. Keep passwords out of URLs and messages. Background operations run non-interactively.
 
+## SSH fork additions
+
+Install a ZIP built from this fork's branch, not an upstream prebuilt ZIP with the same version. When the host advertises page display, plugin actions open/focus the SVN sidebar; otherwise open it first. File menus in the SSH working copy root route Compare BASE, Stage, Unstage and whole-file Revert through the sidebar. Project Update and Ctrl+T / ⌘T use the same review and skip externals. Hosts advertising tree context menus also support right-click in Changes; the More button remains available.
+
+**Show SVN marks in file tree and tabs** is opt-in (off by default) in SVN plugin settings. Enable only for SVN-only workspaces: plugin marks take priority over Git in the host, and SSH cannot reliably detect every overlapping Git checkout. Marks reflect saved working files, clear on a working-copy switch or loss of connection, and refresh by read-only status scans every 60 seconds over SSH even with the page hidden, without calculating diff statistics there.
+
+Compare SVN properties opens read-only BASE and working property snapshots. The displayed root revision is that directory's own revision. Commit, whole-file Revert and SSH Update review saved state and properties again before a write (SSH uses stat metadata, not a remote content hash). Save before review. This does not freeze editor buffers or make SVN changelists into Git staging snapshots. SSH conflict editing remains manual; three-way merge, remote hunk rollback and property/tree conflict resolution are not provided by these additions.
+
 ## SVN sidebar
 
 The sidebar recognizes a working copy, a versioned subdirectory or a parent containing working copies. Operations stay within the opened subtree. Discovery skips symbolic links and stops at each working copy. A single match opens automatically. For multiple matches, choose a working copy first. Each keeps its own draft.

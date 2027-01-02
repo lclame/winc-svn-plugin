@@ -51,7 +51,9 @@ pub struct Backend {
     remote_counts: HashMap<String, (String, Option<Counts>)>,
     pending_stats: Vec<String>,
     inflight: Option<(u64, Vec<String>)>,
-    approval: Option<(Scope, String, String)>,
+    approval: Option<(Scope, String, String, u64)>,
+    revert_approval: Option<(Row, u64)>,
+    update_approval: Option<(Vec<Row>, u64)>,
 }
 
 impl Backend {
@@ -68,6 +70,8 @@ impl Backend {
             pending_stats: Vec::new(),
             inflight: None,
             approval: None,
+            revert_approval: None,
+            update_approval: None,
         }
     }
 
@@ -91,7 +95,25 @@ impl Backend {
                 let rows: Vec<Row> = serde_json::from_value(request["rows"].clone())?;
                 svn.set_checked(&rows, request["checked"].as_bool().unwrap())?;
             }
+            "prepare-update" if svn.remote.is_some() => {
+                self.update_approval = None;
+                let rows = svn.changes(".")?;
+                let scope = rows
+                    .iter()
+                    .map(|(p, c, _)| (p.clone(), c.clone()))
+                    .collect();
+                let stamp = svn.review_stamp(&scope)?;
+                self.update_approval = Some((rows, stamp));
+                return Ok(Value::Null);
+            }
             "update" if svn.remote.is_some() => {
+                let (rows, stamp) = self.update_approval.take().context(t("panel.stale"))?;
+                ensure!(rows == svn.changes(".")?, t("panel.stale"));
+                let scope = rows
+                    .iter()
+                    .map(|(p, c, _)| (p.clone(), c.clone()))
+                    .collect();
+                ensure!(stamp == svn.review_stamp(&scope)?, t("panel.stale"));
                 svn.run(&[
                     "update",
                     "--accept",
@@ -102,13 +124,24 @@ impl Backend {
                 ])?;
             }
             "folder" => svn.add_folder(&serde_json::from_value(request["row"].clone())?)?,
-            "revert" => {
+            "prepare-revert" | "revert" => {
                 let row: Row = serde_json::from_value(request["row"].clone())?;
                 let name = svn.local_path(&row.0)?;
                 if let Some(r) = &svn.remote {
                     r.validate_targets(std::iter::once((name.as_str(), row.1.as_str())))?;
                 }
-                ensure!(svn.change(&name)? == Some(row), t("panel.stale"));
+                ensure!(svn.change(&name)?.as_ref() == Some(&row), t("panel.stale"));
+                let scope = vec![(name.clone(), row.1.clone())];
+                if op == "prepare-revert" {
+                    self.revert_approval = None;
+                    self.revert_approval = Some((row, svn.review_stamp(&scope)?));
+                    return Ok(Value::Null);
+                }
+                let (approved, stamp) = self.revert_approval.take().context(t("panel.stale"))?;
+                ensure!(
+                    approved == row && stamp == svn.review_stamp(&scope)?,
+                    t("panel.stale")
+                );
                 svn.revert(&name)?;
             }
             "prepare" | "preview" => {
@@ -126,24 +159,32 @@ impl Backend {
                 let message = request["message"].as_str().unwrap();
                 ensure!(!message.trim().is_empty(), t("message.empty"));
                 let reply = json!(scope);
-                self.approval = Some((scope, message.into(), selection.into()));
+                let stamp = svn.review_stamp(&scope)?;
+                self.approval = Some((scope, message.into(), selection.into(), stamp));
                 return Ok(reply);
             }
             "commit" => {
                 // Consume the confirmation once, even if another client changed
                 // the WC while the user was reading the list of paths.
-                let (approved, message, selection) =
+                let (approved, message, selection, stamp) =
                     self.approval.take().context(t("panel.stale"))?;
                 ensure!(
                     approved == svn.scope(&selection, &svn.changes(".")?)?,
                     t("panel.stale")
                 );
+                ensure!(stamp == svn.review_stamp(&approved)?, t("panel.stale"));
                 return Ok(decode(&svn.commit(approved, &message)?).trim().into());
             }
             _ => bail!(t("script.unknownAction")),
         }
         self.approval = None;
+        self.revert_approval = None;
+        self.update_approval = None;
         self.refresh()
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
     }
 
     pub fn has_stats(&self) -> bool {
@@ -256,7 +297,11 @@ impl Backend {
                 .context("Missing SVN info entry")?;
             let revision = entry.attribute("revision").unwrap_or("?");
             let url = child_text(entry, "relative-url");
-            location = format!("{}  ·  r{revision}", unquote(url)?);
+            location = format!(
+                "{}  ·  {} r{revision}",
+                unquote(url)?,
+                t("panel.root-revision")
+            );
             self.root_revision = revision.into();
             old_counts = std::mem::take(&mut self.remote_counts);
         }

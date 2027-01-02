@@ -35,12 +35,15 @@ impl File {
             if self.row.1 != "?" {
                 items.push(("history", "sidebar.history"));
                 if self.row.1 == "C" {
-                    items.push(("merge", "cmd.merge"))
+                    items.push(("merge", "action.conflict-file"))
                 }
                 items.push(("revert", "action.revert-selected"));
             }
         } else if self.folder && self.row.1 == "?" {
             items.push(("folder", "panel.folder"))
+        }
+        if (self.file || self.folder) && (svn::tracked(&self.row.1) || self.row.1 == "C") {
+            items.push(("properties", "action.compare-properties"));
         }
         if self.checkable {
             items.push(if self.checked() {
@@ -60,7 +63,7 @@ impl File {
         }
     }
 
-    fn item(&self, prefix_status: bool) -> Value {
+    fn item(&self, prefix_status: bool, native: Option<&str>) -> Value {
         let path = &self.row.0;
         let (parent, name) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
         let prefix = if self.checked() { "✓ " } else { "" };
@@ -73,12 +76,41 @@ impl File {
         if let Some((add, del)) = self.counts {
             tip.push_str(&format!("  +{add} −{del}"));
         }
-        json!({"id":format!("file-{}",key(path)),"text":format!("{prefix}{status}{name}"),"detail":parent,
-              "file":name,"tooltip":tip})
+        let mut item = json!({"id":format!("file-{}",key(path)),"text":format!("{prefix}{status}{name}"),"detail":parent,
+              "file":name,"tooltip":tip});
+        if native.is_some()
+            && let Some((name, _)) = self.native_menu(native.unwrap())
+        {
+            item["menu"] = json!(name);
+        }
+        item
     }
 
-    fn row(&self, selected: bool, width: usize) -> Value {
-        let item = self.item(false);
+    fn native_menu(&self, token: &str) -> Option<(String, Value)> {
+        let items = self.menu();
+        if items.is_empty() {
+            return None;
+        }
+        let name = items
+            .iter()
+            .map(|(action, _)| *action)
+            .collect::<Vec<_>>()
+            .join("-");
+        Some((
+            name,
+            json!(
+                items
+                    .iter()
+                    .map(
+                        |(action, label)| json!({"id":format!("{action}-{token}"),"title":t(label)})
+                    )
+                    .collect::<Vec<_>>()
+            ),
+        ))
+    }
+
+    fn row(&self, selected: bool, width: usize, native: Option<&str>) -> Value {
+        let item = self.item(false, native);
         let id = key(&self.row.0);
         let mut tail = Vec::new();
         if selected {
@@ -113,7 +145,13 @@ impl File {
             name
         } else {
             let active = selected.then_some(&item["id"]);
-            json!({"type":"tree","id":item["id"],"selected":active,"items":[item]})
+            let mut tree = json!({"type":"tree","id":item["id"],"selected":active,"items":[item]});
+            if let Some(token) = native
+                && let Some((name, menu)) = self.native_menu(token)
+            {
+                tree["menus"] = json!({name:menu});
+            }
+            tree
         };
         tail.insert(0, head);
         json!({"type":"box","direction":"row","gap":0,"children":tail})
@@ -158,22 +196,33 @@ impl Group {
         selected: &str,
         width: usize,
         dense: bool,
+        native: Option<&str>,
     ) {
         if !dense {
-            rows.extend(self.files.iter().map(|f| f.row(f.row.0 == selected, width)));
+            rows.extend(
+                self.files
+                    .iter()
+                    .map(|f| f.row(f.row.0 == selected, width, native)),
+            );
             return;
         }
         // Winc 0.4 drops nodes after 4096. Use native batches for very large
         // lists, keeping the status in the label and the active actions visible.
         let append = |rows: &mut Vec<Value>, part: &str, files: &[File]| {
             for (i, chunk) in files.chunks(5000).enumerate() {
-                let items: Vec<_> = chunk.iter().map(|f| f.item(true)).collect();
-                rows.push(json!({"type":"tree","id":format!("changes-{id}-{part}-{i}"),"items":items,"selected":null}));
+                let items: Vec<_> = chunk.iter().map(|f| f.item(true, native)).collect();
+                let mut tree = json!({"type":"tree","id":format!("changes-{id}-{part}-{i}"),"items":items,"selected":null});
+                if let Some(token) = native {
+                    let menus: serde_json::Map<_, _> =
+                        chunk.iter().filter_map(|f| f.native_menu(token)).collect();
+                    tree["menus"] = Value::Object(menus);
+                }
+                rows.push(tree);
             }
         };
         if let Some(index) = self.files.iter().position(|f| f.row.0 == selected) {
             append(rows, "before", &self.files[..index]);
-            rows.push(self.files[index].row(true, width));
+            rows.push(self.files[index].row(true, width, native));
             append(rows, "after", &self.files[index + 1..]);
         } else {
             append(rows, "before", &self.files);
@@ -270,7 +319,13 @@ impl Stage {
             &self.scope
         }
     }
-    pub(super) fn nodes(&self, nodes: &mut Vec<Value>, remote: bool, width: usize) {
+    pub(super) fn nodes(
+        &self,
+        nodes: &mut Vec<Value>,
+        remote: bool,
+        width: usize,
+        native: Option<&str>,
+    ) {
         if let Some((body, _)) = &self.pending {
             nodes.push(json!({"type":"box","id":"review","grow":true,"children":[text(body)]}));
             nodes.push(line(vec![
@@ -358,7 +413,7 @@ impl Stage {
             if collapsed {
                 continue;
             }
-            group.append_rows(&mut rows, &id, &self.selected, width, dense);
+            group.append_rows(&mut rows, &id, &self.selected, width, dense, native);
         }
         if rows.is_empty() {
             rows.push(text(t(if self.data.location.is_empty() {
@@ -406,6 +461,7 @@ impl Sidebar {
         let xml = remote::scan_xml(r)?;
         let data = self.backend.as_mut().unwrap().scanned(xml)?;
         let fresh: Changes = serde_json::from_value(data)?;
+        self.publish_marks()?;
         if self.stage.data == fresh {
             return Ok(false);
         }
@@ -430,6 +486,7 @@ impl Sidebar {
         groups.retain(|g| !g.files.is_empty());
         groups.sort_by_cached_key(|g| (g.files[0].row.1 == "?", g.files[0].row.0.to_lowercase()));
         self.stage.check_scope();
+        self.publish_marks()?;
         Ok(())
     }
 
@@ -439,16 +496,20 @@ impl Sidebar {
             .request(json!({"op":"refresh","force":force}))
             .inspect_err(|_| {
                 self.stage.data = Changes::default();
+                let _ = self.marks.clear();
             })?;
-        self.stage.replace(data)
+        self.stage.replace(data)?;
+        self.publish_marks()
     }
 
     fn write_changes(&mut self, request: Value) -> Result<Value> {
         self.next_scan();
-        self.request(request).inspect_err(|_| {
+        let data = self.request(request).inspect_err(|_| {
             // SVN may have finished add/delete before the changelist update failed.
             let _ = self.refresh(true);
-        })
+        })?;
+        self.publish_marks()?;
+        Ok(data)
     }
 
     pub(super) fn finish_file_pick(&mut self, msg: &Value) -> Result<bool> {
@@ -480,8 +541,39 @@ impl Sidebar {
         Ok(true)
     }
 
+    pub(super) fn menu_token(&self) -> String {
+        let host = self.remote.as_ref().map(|r| r.host.as_str()).unwrap_or("");
+        key(&format!("{}:{}:{}", self.epoch, host, self.root.display()))
+    }
+
     pub(super) fn stage_event(&mut self, method: &str, p: &Value) -> Result<bool> {
         let id = p["id"].as_str().unwrap_or_default();
+        if method == "winc/nodeMenu" {
+            if !self.marks.native_menus || self.stage.confirming() {
+                return Ok(false);
+            }
+            let Some((action, token)) = p["entry"].as_str().and_then(|s| s.rsplit_once('-')) else {
+                return Ok(false);
+            };
+            if token != self.menu_token() {
+                return Ok(false);
+            }
+            let Some(item) = p["item"].as_str().and_then(|s| s.strip_prefix("file-")) else {
+                return Ok(false);
+            };
+            let Some(file) = self.stage.files().find(|f| key(&f.row.0) == item) else {
+                return Ok(false);
+            };
+            if !file.menu().iter().any(|(offered, _)| *offered == action) {
+                return Ok(false);
+            }
+            let row = file.row.clone();
+            self.stage.pick = None;
+            self.preview = None;
+            self.file_action(action, row)?;
+            return Ok(true);
+        }
+
         if method == "winc/change" && (id.starts_with("file-") || id.starts_with("changes-")) {
             return Ok(false);
         }
@@ -564,7 +656,7 @@ impl Sidebar {
             ("winc/click", "update")
                 if self.remote.is_some() && !self.stage.data.location.is_empty() =>
             {
-                self.stage.pending = Some((t("remote.update").into(), json!({"op":"update"})));
+                self.begin_update()?;
             }
             ("winc/click", "preview") => {
                 let patch = self.request(json!({"op":"preview","scope":self.stage.scope()}))?;
@@ -655,6 +747,11 @@ impl Sidebar {
                         ("winc/click", "file") if file.file => "select",
                         ("winc/activate", "file") if file.file => "open",
                         ("winc/click", "file") if file.folder && file.row.1 == "?" => "folder",
+                        ("winc/click", "file")
+                            if file.folder && (svn::tracked(&file.row.1) || file.row.1 == "C") =>
+                        {
+                            "properties"
+                        }
                         ("winc/click", "menu") => {
                             let actions = file.menu();
                             if actions.is_empty() {
@@ -760,6 +857,19 @@ impl Sidebar {
                     let _ = send("winc/notify", json!({"message":error,"level":"error"}));
                 });
             }
+            "properties" => {
+                let [before, after] = svn.property_sides(&path, &row.1)?;
+                let body = rpc_body(
+                    "winc/showDiff",
+                    json!({
+                        "id":"svn-properties","title":format!("{} · {path}",t("action.compare-properties")),
+                        "left":{"text":before,"title":format!("BASE · {path}")},
+                        "right":{"text":after,"title":format!("{} · {path}",t("panel.changes"))}
+                    }),
+                );
+                ensure!(body.len() <= DIFF_LIMIT, t("remote.large"));
+                frame(body)?;
+            }
             "merge" => {
                 if self.remote.is_some() {
                     send("winc/openFile", file)?;
@@ -768,6 +878,9 @@ impl Sidebar {
                 }
             }
             "revert" | "folder" => {
+                if action == "revert" {
+                    self.request(json!({"op":"prepare-revert","row":row}))?;
+                }
                 let warning = if action == "revert" {
                     t("confirm.revert-selected")
                 } else {
@@ -781,6 +894,43 @@ impl Sidebar {
             _ => unreachable!(),
         }
         Ok(())
+    }
+
+    pub(super) fn begin_update(&mut self) -> Result<()> {
+        ensure!(
+            self.remote.is_some() && !self.stage.data.location.is_empty(),
+            t("sidebar.noProject")
+        );
+        self.request(json!({"op":"prepare-update"}))?;
+        self.stage.pending = Some((
+            format!("{}\n\n{}", t("remote.update"), self.root.display()),
+            json!({"op":"update"}),
+        ));
+        Ok(())
+    }
+
+    pub(super) fn remote_file_action(&mut self, action: &str, path: &str) -> Result<()> {
+        let remote = self.remote.as_ref().context(t("sidebar.noProject"))?;
+        let path = remote.relative(path)?;
+        ensure!(path != ".", t("script.regularFile"));
+        let f = self.stage.files().find(|f| f.row.0 == path);
+        if let Some(f) = f {
+            ensure!(
+                f.file && f.menu().iter().any(|(a, _)| *a == action),
+                t("panel.stale")
+            );
+            let row = f.row.clone();
+            self.file_action(action, row)
+        } else if action == "compare" {
+            let metadata = remote.metadata(std::iter::once(path.as_str()))?;
+            ensure!(
+                metadata.get(&path).is_some_and(|m| m.0 == 0x8000),
+                t("script.regularFile")
+            );
+            self.file_action(action, (path, " ".into(), String::new()))
+        } else {
+            anyhow::bail!(t("panel.stale"))
+        }
     }
 
     pub(super) fn compare(&mut self, row: Row) -> Result<()> {

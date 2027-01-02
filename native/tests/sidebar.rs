@@ -26,6 +26,26 @@ impl Host {
     }
 
     fn launch(repo: &Repo, exe: &std::path::Path) -> Self {
+        Self::launch_config(repo, exe, Value::Null, false, true)
+    }
+
+    fn configured(repo: &Repo, caps: Value, marks: bool, open: bool) -> Self {
+        Self::launch_config(
+            repo,
+            std::path::Path::new(env!("CARGO_BIN_EXE_winc-svn-ui")),
+            caps,
+            marks,
+            open,
+        )
+    }
+
+    fn launch_config(
+        repo: &Repo,
+        exe: &std::path::Path,
+        caps: Value,
+        marks: bool,
+        open: bool,
+    ) -> Self {
         let mut child = Command::new(exe)
             .env("PATH", &repo.bin)
             .args(["svn", "sidebar"])
@@ -44,11 +64,13 @@ impl Host {
             }
         });
         let mut host = Self { child, out };
-        host.send("initialize",json!({"workspace":{"path":repo.wc,"remote":null},"settings":{"messageLanguage":"en-US","logLimit":1}}));
-        host.send(
-            "pageOpened",
-            json!({"page":"svn","tab":7,"width":576,"height":710}),
-        );
+        host.send("initialize",json!({"workspace":{"path":repo.wc,"remote":null},"capabilities":caps,"settings":{"messageLanguage":"en-US","logLimit":1,"explorerMarks":marks}}));
+        if open {
+            host.send(
+                "pageOpened",
+                json!({"page":"svn","tab":7,"width":576,"height":710}),
+            );
+        }
         host
     }
 
@@ -1264,7 +1286,8 @@ fn ssh_reuses_tabs_diff_history_and_selected_commit() {
     let mut h = Host::start(&repo);
     let files = h.switch_to_ssh(&repo);
     assert!(node(&files, "update").is_some());
-    assert!(node(&h.click("update"), "confirm").is_some());
+    h.send("click", json!({"page":"svn","id":"update"}));
+    assert!(node(&h.ssh_page(&repo), "confirm").is_some());
     h.click("cancel");
     assert_eq!(
         node(&files, "tabs").unwrap()["titles"],
@@ -1496,7 +1519,8 @@ fn ssh_save_merges_paths_and_reset_requires_review() {
     let reset = select_file(&mut h, &view, "other.txt").replace("file-", "reset-");
     let selected = h.ssh_page(&repo);
     assert!(node(&selected, &reset).is_some());
-    assert!(node(&h.click(&reset), "confirm").is_some());
+    h.send("click", json!({"page":"svn","id":reset}));
+    assert!(node(&h.ssh_page(&repo), "confirm").is_some());
     h.click("cancel");
     assert_eq!(
         std::fs::read_to_string(repo.wc.join("other.txt")).unwrap(),
@@ -1680,4 +1704,259 @@ fn selected_actions_keep_native_status_at_every_width() {
         assert!(parts.iter().all(|n| n["height"] == 24));
     }
     assert!(node(&narrow, &other).is_some());
+}
+
+fn modern_capabilities() -> Value {
+    json!({
+        "notifications":["winc/setFileMarks"],
+        "requests":["winc/showPage"],
+        "events":["winc/nodeMenu"],
+        "nodeProperties":{"tree":["items.menu","menus"]},
+        "fileMarkRemoval":true,
+        "limits":{"marks":1000,"fileMarks":10000}
+    })
+}
+
+impl Host {
+    fn until(&mut self, method: &str) -> Value {
+        loop {
+            let msg = self
+                .out
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            if msg["method"] == method {
+                return msg;
+            }
+        }
+    }
+}
+
+#[test]
+fn native_marks_are_opt_in_and_follow_saved_clean_paths_and_mixed_git() {
+    let repo = Repo::new();
+    repo.write("other.txt", "edit");
+    let mut h = Host::configured(&repo, modern_capabilities(), true, false);
+    let first = h.until("winc/setFileMarks");
+    assert_eq!(first["params"]["replace"], true);
+    assert_eq!(
+        first["params"]["marks"],
+        json!([{"path":repo.wc.join("other.txt"),"kind":"modified"}])
+    );
+    repo.svn(&["revert", "other.txt"]);
+    h.send("documentSaved", json!({"path":repo.wc.join("other.txt")}));
+    let clean = h.until("winc/setFileMarks");
+    assert_eq!(
+        clean["params"]["marks"],
+        json!([{"path":repo.wc.join("other.txt"),"kind":null}])
+    );
+    repo.write("other.txt", "edit again");
+    h.send("documentSaved", json!({"path":repo.wc.join("other.txt")}));
+    assert_eq!(
+        h.until("winc/setFileMarks")["params"]["marks"][0]["kind"],
+        "modified"
+    );
+    std::fs::create_dir(repo.wc.join(".git")).unwrap();
+    h.send("filesChanged", json!({"rescan":true}));
+    assert_eq!(
+        h.until("winc/setFileMarks")["params"]["marks"][0]["kind"],
+        Value::Null
+    );
+    std::fs::remove_dir(repo.wc.join(".git")).unwrap();
+    h.send("filesChanged", json!({"rescan":true}));
+    assert_eq!(
+        h.until("winc/setFileMarks")["params"]["marks"][0]["kind"],
+        "modified"
+    );
+    h.send(
+        "settingsChanged",
+        json!({"settings":{"messageLanguage":"en-US","explorerMarks":false}}),
+    );
+    let off = h.until("winc/setFileMarks");
+    assert_eq!(off["params"], json!({"replace":true,"marks":[]}));
+}
+
+#[test]
+fn remote_marks_use_remote_refs_and_clear_on_disconnect() {
+    let repo = Repo::new();
+    repo.write("other.txt", "edit");
+    let mut h = Host::configured(&repo, modern_capabilities(), true, false);
+    h.until("winc/setFileMarks");
+    h.send(
+        "workspaceChanged",
+        json!({"remote":{"host":"test","path":"/work dir"}}),
+    );
+    let clear = h.until("winc/setFileMarks");
+    assert_eq!(clear["params"], json!({"replace":true,"marks":[]}));
+    let marks = h.ssh(&repo, "winc/setFileMarks");
+    assert_eq!(
+        marks["params"]["marks"],
+        json!([{"remote":{"host":"test","path":"/work dir/other.txt"},"kind":"modified"}])
+    );
+    h.send("connectionChanged", json!({"host":"test","state":"lost"}));
+    assert_eq!(
+        h.until("winc/setFileMarks")["params"],
+        json!({"replace":true,"marks":[]})
+    );
+}
+
+#[test]
+fn action_opens_own_sidebar_on_capable_host_and_falls_back_on_old_host() {
+    let repo = Repo::new();
+    let mut modern = Host::configured(&repo, modern_capabilities(), false, false);
+    modern.send("action", json!({"action":"commit"}));
+    let req = modern.until("winc/showPage");
+    assert_eq!(req["params"], json!({"page":"svn","focus":true}));
+    modern.send(
+        "pageOpened",
+        json!({"page":"svn","tab":7,"width":576,"height":710}),
+    );
+    modern.write_message(json!({"jsonrpc":"2.0","id":req["id"],"result":null}));
+    assert!(node(&modern.render(), "message").is_some());
+    assert_eq!(modern.until("winc/focus")["params"]["id"], "message");
+
+    let mut old = Host::configured(&repo, Value::Null, false, false);
+    old.send("action", json!({"action":"commit"}));
+    assert!(
+        old.until("winc/notify")["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("sidebar")
+    );
+}
+
+#[test]
+fn native_context_menu_dispatches_to_exact_current_row() {
+    let repo = Repo::new();
+    repo.write("other.txt", "edit");
+    let mut h = Host::configured(&repo, modern_capabilities(), false, true);
+    let view = h.render();
+    let tree = node(&view, "files").unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["children"][0])
+        .find(|r| r["items"][0]["text"] == "other.txt")
+        .unwrap();
+    let item = &tree["items"][0];
+    let menu = &tree["menus"][item["menu"].as_str().unwrap()];
+    let stage = menu
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "Stage")
+        .unwrap();
+    h.send(
+        "nodeMenu",
+        json!({"page":"svn","id":tree["id"],"item":item["id"],"entry":stage["id"]}),
+    );
+    let view = h.render();
+    assert!(view.to_string().contains("✓ other.txt"));
+    assert!(repo.svn(&["status"]).contains("winc-staged"));
+}
+
+#[test]
+fn saved_edits_or_properties_after_review_require_another_commit_approval() {
+    let repo = Repo::new();
+    repo.write("other.txt", "one");
+    repo.svn(&["changelist", "winc-staged", "other.txt"]);
+    let mut h = Host::start(&repo);
+    h.render();
+    h.send(
+        "input",
+        json!({"page":"svn","id":"message","value":"reviewed only"}),
+    );
+    h.render();
+    assert!(node(&h.click("commit"), "confirm").is_some());
+    repo.write("other.txt", "two"); // same status, same size
+    h.click("confirm");
+    assert!(!repo.svn(&["log", "-r", "HEAD"]).contains("reviewed only"));
+    assert!(node(&h.click("commit"), "confirm").is_some());
+    repo.svn(&["propset", "test:approval", "changed", "other.txt"]);
+    h.click("confirm");
+    assert!(!repo.svn(&["log", "-r", "HEAD"]).contains("reviewed only"));
+    h.click("refresh");
+    assert!(node(&h.click("commit"), "confirm").is_some());
+    h.click("confirm");
+    assert!(repo.svn(&["log", "-r", "HEAD"]).contains("reviewed only"));
+}
+
+#[test]
+fn remote_actions_capture_path_and_recheck_revert_and_update() {
+    let repo = Repo::new();
+    repo.write("other.txt", "one");
+    let mut h = Host::start(&repo);
+    h.switch_to_ssh(&repo);
+    let context = json!({"remote":{"host":"test","path":"/work dir/other.txt"}});
+    h.send("action", json!({"action":"remote-stage","context":context}));
+    assert!(h.ssh_page(&repo).to_string().contains("✓ other.txt"));
+    h.send(
+        "action",
+        json!({"action":"remote-revert","context":context}),
+    );
+    assert!(node(&h.ssh_page(&repo), "confirm").is_some());
+    repo.write("other.txt", "two");
+    h.send("click", json!({"page":"svn","id":"confirm"}));
+    h.ssh_page(&repo);
+    assert_eq!(
+        std::fs::read_to_string(repo.wc.join("other.txt")).unwrap(),
+        "two"
+    );
+    h.send("action", json!({"action":"remote-update","context":{}}));
+    assert!(node(&h.ssh_page(&repo), "confirm").is_some());
+    repo.write("other.txt", "new");
+    h.send("click", json!({"page":"svn","id":"confirm"}));
+    let result = h.ssh_page(&repo);
+    assert!(result.to_string().contains("changed"));
+    assert_eq!(
+        std::fs::read_to_string(repo.wc.join("other.txt")).unwrap(),
+        "new"
+    );
+}
+
+#[test]
+fn property_comparison_is_read_only_and_shows_working_values() {
+    let repo = Repo::new();
+    repo.svn(&["propset", "test:mode", "before", "other.txt"]);
+    repo.svn(&["commit", "-m", "base property", "other.txt"]);
+    repo.svn(&["propset", "test:mode", "after", "other.txt"]);
+    let mut h = Host::configured(&repo, modern_capabilities(), false, true);
+    let view = h.render();
+    let tree = node(&view, "files").unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["children"][0])
+        .find(|r| r["items"][0]["text"] == "other.txt")
+        .unwrap();
+    let item = &tree["items"][0];
+    let menu = &tree["menus"][item["menu"].as_str().unwrap()];
+    let properties = menu
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "Compare SVN properties")
+        .unwrap();
+    h.send(
+        "nodeMenu",
+        json!({"page":"svn","id":tree["id"],"item":item["id"],"entry":properties["id"]}),
+    );
+    let diff = h.until("winc/showDiff");
+    assert_eq!(diff["params"]["id"], "svn-properties");
+    assert!(
+        diff["params"]["left"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("before")
+    );
+    assert!(
+        diff["params"]["right"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("after")
+    );
+    assert!(diff["params"]["right"].get("path").is_none());
+    assert_eq!(
+        repo.svn(&["propget", "test:mode", "other.txt"]).trim(),
+        "after"
+    );
 }

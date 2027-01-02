@@ -14,10 +14,18 @@ SSH 更改页打开时，插件独立运行只读的 svn status --show-updates�
 - 断线或超时后请检查状态和日志，再决定是否重试。工作区外路径、符号链接和不支持的文件名会受到限制。远程未跟踪文件不统计行数，不递归发现多个工作副本。
 - 远程冲突通过 Winc 打开文件处理，三栏合并和依赖本地程序的部分菜单仍限本地。并排差异受 Winc 1 MiB 消息限制，超大文件、其他编码 和二进制内容建议在远程终端处理。
 
+## 原生交互增强（本分支）
+
+- 新宿主若声明 `winc/showPage`，在文件树等位置调用 SVN 日志、历史或提交会打开 SVN 面板并聚焦对应控件；旧宿主仍需手动打开面板。SSH 工作副本根目录的文件菜单提供比较 BASE、暂存/取消暂存和整文件还原；项目菜单的「更新」及 `Ctrl+T` / `⌘T` 共用面板确认，跳过 externals。若旧宿主不能自动打开面板，先打开再操作。
+- 新宿主若声明树形右键菜单能力，可直接在更改页文件行右键操作；更多按钮、窄窗口和旧宿主继续使用原有菜单。这里的暂存仍是 SVN changelist，不是 Git 索引，也不是按行提交。
+- 「设置 → 插件 → SVN → 在文件树和标签显示 SVN 状态」默认关闭。仅在纯 SVN 工作区启用，支持 `winc/setFileMarks` 的宿主才会显示。状态来自已保存的 SVN 工作副本；切换根目录、失联或状态读取失败会清除旧标记。启用后关闭更改页仍可同步文件状态，SSH 每 60 秒只读扫描，保存时优先刷新，不在隐藏页计算行数。该 API 的标记可优先于 Git；本地会跳过检测到的 Git 重叠路径，SSH 无法可靠识别所有重叠仓库，混合工作区请保持关闭。没有新增宿主权限。
+- 文件菜单的「比较 SVN 属性」使用只读并排文本展示 BASE 和工作副本属性值，目录属性也可查看。位置栏的修订号明确是打开目录的 revision，不能代表每个文件的 revision。SSH 冲突文件只进行手动编辑，属性/树冲突解决、三栏合并及远端行块还原不承诺支持。
+- 提交、整文件还原和 SSH 递归更新确认前后核对路径、状态、工作版本、属性及已保存文件（本地内容流式检查，SSH 使用现有 stat 的大小/时间/inode）。确认后状态或内容变化会要求重新核对。这不是原子事务、编辑器缓冲区快照或远程内容哈希，请先保存所有编辑；断线时仍须核对真实 SVN 状态，不能直接重试未知结果。
+
 ## 安装与使用
 
 1. 准备 Winc 0.4.0 或更高版本、Subversion CLI 和 Winc 命令行工具。运行 `svn --version --quiet` 和 `winc --version` 检查。
-2. 从 [GitHub Releases](https://github.com/lizhian/winc-svn-plugin/releases) 或[三平台构建记录](https://github.com/lizhian/winc-svn-plugin/actions/workflows/test.yml) 获取对应平台的插件 ZIP。使用构建产物时先解开外层压缩包。升级前请保存旧窗口中的草稿并关闭旧窗口。
+2. 本分支必须使用 fork 自己构建的对应平台插件 ZIP；上游 [GitHub Releases](https://github.com/lizhian/winc-svn-plugin/releases) 或[三平台构建记录](https://github.com/lizhian/winc-svn-plugin/actions/workflows/test.yml) 的旧包不含本分支功能。使用构建产物时先解开外层压缩包。升级前请保存旧窗口中的草稿并关闭旧窗口。
 3. 在「设置 → 插件 → 添加插件」安装插件 ZIP，核对程序和工作区文件权限后启用。包内含 `winc-svn-ui`，无需另装运行时。
 4. 打开本地工作副本根目录或包含工作副本的上级目录，点击侧边栏顶部的 SVN 图标。快捷键可用时也可按 `⌘0`（Windows、Linux 用 `Alt+0`）。首次检出可通过命令面板运行「SVN：检出仓库」。
 
@@ -38,7 +46,7 @@ SSH 更改页打开时，插件独立运行只读的 svn status --show-updates�
 
 Winc 0.4.0 会为已启用插件固定注册侧边栏图标。普通目录下不会显示 SVN 操作和标签。若要在某项目中连图标一起隐藏，可在该项目的 `.winc/config.json` 中将 `plugins.active` 下的 `lizhian.svn` 设为 `false`。
 
-Winc 0.4.0 的插件动作只能切换 SVN 内部标签。若侧边栏尚未显示，请用 `⌘0` / `Alt+0` 打开。使用每行右侧菜单访问文件操作，Winc 文件树的右键菜单也保留了 SVN 命令。
+Winc 0.4.0 的旧协议插件动作只能切换 SVN 内部标签。若侧边栏尚未显示，请用 `⌘0` / `Alt+0` 打开。支持自动显示页面的宿主按能力启用。使用每行右侧菜单访问文件操作，Winc 文件树的右键菜单也保留了 SVN 命令。
 
 [中文操作说明](plugins/winc-svn-plugin/README.zh-CN.md) · [English](plugins/winc-svn-plugin/README.md) · [Winc Git 操作参考](https://winc.si/zh-cn/manual/git/)
 

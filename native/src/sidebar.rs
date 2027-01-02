@@ -1,6 +1,7 @@
 //! One Winc main process per editor window. Only this loop mutates the working copy.
 mod history;
 mod incoming;
+mod marks;
 pub(crate) mod remote;
 mod splitter;
 mod staging;
@@ -115,7 +116,11 @@ pub fn run() -> Result<()> {
     let mut page = Sidebar::default();
     loop {
         // A double click opens the file without leaving an unwanted diff behind.
-        let scan = if page.can_scan() { page.scan_at } else { None };
+        let scan = if page.can_scan() || page.can_scan_marks() {
+            page.scan_at
+        } else {
+            None
+        };
         let incoming = page.can_scan().then(|| page.stage.incoming.deadline());
         let deadline = page
             .preview
@@ -148,6 +153,9 @@ pub fn run() -> Result<()> {
                     if scan == Some(deadline) {
                         page.next_scan();
                         page.scan_id = page.remote.as_ref().unwrap().scan(false).ok();
+                        if page.scan_id.is_none() {
+                            page.marks.clear()?;
+                        }
                         continue;
                     }
                     if page.splitter.deadline() == Some(deadline) {
@@ -190,14 +198,29 @@ pub fn run() -> Result<()> {
                     match page.finish_scan(&msg["result"]) {
                         Ok(true) => render(page.nodes())?,
                         Ok(false) => {}
-                        Err(e) => send(
-                            "winc/notify",
-                            json!({"message":e.to_string(),"level":"error"}),
-                        )?,
+                        Err(e) => {
+                            page.marks.clear()?;
+                            send(
+                                "winc/notify",
+                                json!({"message":e.to_string(),"level":"error"}),
+                            )?;
+                        }
+                    }
+                } else if page.can_scan_marks() {
+                    if page.scan_marks(&msg["result"]).is_err() {
+                        page.marks.clear()?;
                     }
                 }
             } else {
                 page.fill_stats(&msg)?;
+            }
+            continue;
+        }
+        if page.show_page_request.is_some_and(|id| msg["id"] == id) {
+            page.show_page_request = None;
+            if msg.get("error").is_some() {
+                page.pending_remote_action = None;
+                send("winc/notify", json!({"message":t("sidebar.show")}))?;
             }
             continue;
         }
@@ -257,6 +280,10 @@ struct Sidebar {
     preview: Option<(Instant, svn::Row)>,
     focus: Option<&'static str>,
     pending_file: Option<String>,
+    pending_remote_action: Option<(String, Option<String>)>,
+    show_page_request: Option<u64>,
+    marks: marks::Marks,
+    connected: bool,
 }
 
 impl Sidebar {
@@ -268,11 +295,41 @@ impl Sidebar {
             && !self.stage.confirming()
             && self.error.is_empty()
     }
+    fn can_scan_marks(&self) -> bool {
+        self.marks.active()
+            && self.connected
+            && self.remote.is_some()
+            && self.backend.is_some()
+            && !self.stage.confirming()
+    }
+    fn scan_marks(&mut self, result: &Value) -> Result<()> {
+        let xml = remote::scan_xml(result)?;
+        let svn = self.svn();
+        let rows = svn.mark_rows(Some(xml))?;
+        self.marks.publish(&svn, &self.root, &rows)
+    }
+    fn refresh_marks(&mut self) -> Result<()> {
+        if !self.marks.active() || self.backend.is_none() {
+            return self.marks.clear();
+        }
+        let svn = self.svn();
+        let rows = svn.mark_rows(None)?;
+        self.marks.publish(&svn, &self.root, &rows)
+    }
+    fn publish_marks(&mut self) -> Result<()> {
+        let svn = self.svn();
+        if let Some(backend) = &self.backend {
+            self.marks.publish(&svn, &self.root, backend.rows())
+        } else {
+            self.marks.clear()
+        }
+    }
     fn next_scan(&mut self) {
         self.scan_id = None;
         self.scan_at = Some(Instant::now() + std::time::Duration::from_secs(60));
     }
-    fn workspace(&mut self, place: &Value) {
+    fn workspace(&mut self, place: &Value) -> Result<()> {
+        self.marks.clear()?;
         *self = Self {
             epoch: self.epoch,
             open: self.open,
@@ -281,6 +338,8 @@ impl Sidebar {
             splitter: std::mem::take(&mut self.splitter),
             cancel: self.cancel.clone(),
             limit: self.limit,
+            connected: true,
+            marks: std::mem::take(&mut self.marks),
             ..Self::default()
         };
         self.remote = remote::Remote::new(&place["remote"], self.epoch);
@@ -292,6 +351,51 @@ impl Sidebar {
             && let Some(path) = place["path"].as_str()
         {
             self.workspace.folder = PathBuf::from(path);
+        }
+        if self.marks.active() && !self.open {
+            if self.remote.is_some() {
+                self.scan_at = Some(Instant::now());
+            } else {
+                self.discover();
+                self.watch_local()?;
+                if self.refresh_marks().is_err() {
+                    self.marks.clear()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn watch_local(&self) -> Result<()> {
+        let patterns = if self.workspace.folder.is_absolute() {
+            json!(["**/*"])
+        } else {
+            Value::Null
+        };
+        rpc("winc/watchFiles", json!({"patterns":patterns}))
+    }
+
+    fn show_sidebar(&mut self) -> Result<()> {
+        if self.marks.show_page {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            self.show_page_request = Some(id);
+            frame(json!({"jsonrpc":"2.0","id":id,"method":"winc/showPage","params":{"page":"svn","focus":true}}).to_string())
+        } else {
+            self.pending_remote_action = None;
+            send("winc/notify", json!({"message":t("sidebar.show")}))
+        }
+    }
+
+    fn finish_remote_action(&mut self) -> Result<()> {
+        if let Some((action, path)) = self.pending_remote_action.take() {
+            ensure!(self.remote.is_some() && self.connected, t("remote.failed"));
+            if action == "update" {
+                self.begin_update()
+            } else {
+                self.remote_file_action(&action, &path.context(t("panel.stale"))?)
+            }
+        } else {
+            Ok(())
         }
     }
 
@@ -378,10 +482,24 @@ impl Sidebar {
                 svn::set_language(s["messageLanguage"].as_str().unwrap_or("auto"));
                 self.limit = s["logLimit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
                 if method == "winc/initialize" {
-                    self.workspace(&p["workspace"])
+                    self.marks.initialize(p);
+                    self.workspace(&p["workspace"])?;
+                } else {
+                    self.marks.enabled = s["explorerMarks"] == true;
+                    if !self.marks.active() {
+                        self.marks.clear()?;
+                    } else if self.remote.is_some() && self.connected {
+                        self.scan_at = Some(Instant::now());
+                    } else if self.remote.is_none() {
+                        self.discover();
+                        self.watch_local()?;
+                        if self.refresh_marks().is_err() {
+                            self.marks.clear()?;
+                        }
+                    }
                 }
             }
-            "winc/workspaceChanged" => self.workspace(p),
+            "winc/workspaceChanged" => self.workspace(p)?,
             "winc/connectionChanged" if self.remote.is_some() => {
                 let r = self.remote.as_mut().unwrap();
                 if p["host"] != r.host {
@@ -391,6 +509,10 @@ impl Sidebar {
                 r.epoch = self.epoch;
                 r.clear_snapshots();
                 let lost = p["state"] != "connected";
+                self.connected = !lost;
+                self.marks.clear()?;
+                self.pending_remote_action = None;
+                self.show_page_request = None;
                 self.stage.cancel();
                 self.info = Value::Null;
                 self.preview = None;
@@ -400,7 +522,12 @@ impl Sidebar {
                     self.error = t("remote.failed").into();
                     self.stage.clear_files();
                 } else if self.open {
-                    self.show(self.tab, None)?
+                    self.show(self.tab, None)?;
+                    if self.marks.active() {
+                        self.scan_at = Some(Instant::now());
+                    }
+                } else if self.marks.active() {
+                    self.scan_at = Some(Instant::now());
                 }
             }
             "winc/activeEditorChanged" => {
@@ -436,11 +563,18 @@ impl Sidebar {
                 self.open = false;
                 self.stage.cancel();
                 self.splitter.cancel();
+                self.preview = None;
+                self.pending_remote_action = None;
             }
             "winc/action" => {
                 let action = p["action"].as_str().unwrap_or_default();
+                let remote_action = action.strip_prefix("remote-");
+                if remote_action.is_some() && (self.remote.is_none() || !self.connected) {
+                    return Ok(false);
+                }
                 let tab = match action {
-                    "commit" | "scope" | "changes" => 0,
+                    "commit" | "scope" | "changes" | "remote-compare" | "remote-stage"
+                    | "remote-unstage" | "remote-revert" | "remote-update" => 0,
                     "log" | "search" => 1,
                     "history" => 2,
                     "info" => 3,
@@ -456,15 +590,27 @@ impl Sidebar {
                     self.stage.reset_scope(action == "scope");
                 }
                 let path = self.editor_path(&p["context"]);
+                // Capture the context at the user gesture. Never substitute the later
+                // active editor, or an identically named file on a different host.
+                if let Some(action) = remote_action {
+                    ensure!(
+                        action == "update" || path.as_ref().is_some_and(|p| p != "."),
+                        t("script.outsideProject")
+                    );
+                    self.pending_remote_action = Some((action.into(), path.clone()));
+                } else {
+                    self.pending_remote_action = None;
+                }
                 if !self.open {
                     self.tab = tab;
                     if tab == 2 {
                         self.pending_file = path
                     }
-                    send("winc/notify", json!({"message":t("sidebar.show")}))?;
+                    self.show_sidebar()?;
                     return Ok(false);
                 }
                 self.show(tab, path)?;
+                self.finish_remote_action()?;
             }
             "winc/change" if self.open && p["page"] == "svn" && p["id"] == "working-copy" => {
                 self.choose_root(&p["value"])?;
@@ -479,6 +625,9 @@ impl Sidebar {
             }
             "winc/documentSaved" if self.remote.is_some() => {
                 if !self.can_scan() {
+                    if self.can_scan_marks() && self.editor_path(p).is_some_and(|n| n != ".") {
+                        self.scan_at = Some(Instant::now());
+                    }
                     return Ok(false);
                 }
                 let Some(name) = self.editor_path(p).filter(|n| n != ".") else {
@@ -490,6 +639,19 @@ impl Sidebar {
                 }
             }
             "winc/filesChanged" if self.remote.is_some() => return Ok(false),
+            "winc/filesChanged" | "winc/documentSaved"
+                if self.remote.is_none()
+                    && self.marks.active()
+                    && (!self.open || self.tab != 0) =>
+            {
+                if self.workspace.needs_scan(p) {
+                    self.discover();
+                }
+                if self.refresh_marks().is_err() {
+                    self.marks.clear()?;
+                }
+                return Ok(false);
+            }
             "winc/documentSaved" | "winc/filesChanged"
                 if self.open
                     && self.backend.is_some()
@@ -499,6 +661,7 @@ impl Sidebar {
                 self.refresh(false)?
             }
             "winc/click" | "winc/activate" | "winc/input" | "winc/submit" | "winc/change"
+            | "winc/nodeMenu"
                 if self.open && p["page"] == "svn" && self.backend.is_some() =>
             {
                 if method == "winc/change" && p["id"] == "tabs" {
@@ -542,15 +705,14 @@ impl Sidebar {
         {
             if self.remote.is_none() && method != "winc/settingsChanged" {
                 self.discover();
-                let patterns = if self.workspace.folder.is_absolute() {
-                    json!(["**/*"])
-                } else {
-                    Value::Null
-                };
-                rpc("winc/watchFiles", json!({"patterns":patterns}))?;
+                self.watch_local()?;
             }
             let path = self.pending_file.take();
             self.show(self.tab, path)?;
+            self.finish_remote_action()?;
+            if self.marks.active() && self.remote.is_some() && self.connected && self.tab != 0 {
+                self.scan_at = Some(Instant::now());
+            }
         }
         Ok(true)
     }
@@ -624,9 +786,15 @@ impl Sidebar {
                     nodes.push(line(actions));
                 }
             }
-            _ => self
-                .stage
-                .nodes(&mut nodes, self.remote.is_some(), self.changes_width),
+            _ => {
+                let token = self.menu_token();
+                self.stage.nodes(
+                    &mut nodes,
+                    self.remote.is_some(),
+                    self.changes_width,
+                    self.marks.native_menus.then_some(token.as_str()),
+                );
+            }
         }
         nodes
     }

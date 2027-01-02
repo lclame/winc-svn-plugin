@@ -75,6 +75,13 @@
         "integer": true
       },
       {
+        "key": "explorerMarks",
+        "title": "%setting.explorerMarks%",
+        "description": "%setting.explorerMarks.description%",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "gitKeys",
         "title": "%setting.gitKeys%",
         "type": "boolean",
@@ -228,7 +235,7 @@
         "cwd": "${project:root}",
         "save": "all",
         "in": "terminal",
-        "when": {"projectFiles": [".svn"]}
+        "when": {"projectFiles": [".svn"], "remote": false}
       },
       {
         "id": "update-file",
@@ -755,7 +762,8 @@
         "icon": "winc:git-commit",
         "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"]}
       },
-      {"command": "update", "where": "toolbar", "title": "%button.update%", "icon": "winc:download", "when": {"projectFiles": [".svn"]}},
+      {"command": "update", "where": "toolbar", "title": "%button.update%", "icon": "winc:download", "when": {"projectFiles": [".svn"], "remote": false}},
+      {"command": "main:lizhian.svn.remote-update", "where": "toolbar", "title": "%button.update%", "icon": "winc:download", "when": {"projectFiles": [".svn"], "remote": true}},
       {
         "command": "main:lizhian.svn.log",
         "where": "tabBar",
@@ -780,6 +788,7 @@
         "title": "%button.changes%"
       },
       {"command": "compare", "where": ["file", "tab", "editor"], "icon": "winc:diff", "when": {"projectFiles": [".svn"], "remote": false}},
+      {"command": "main:lizhian.svn.remote-compare", "where": ["file", "tab", "editor"], "title": "%cmd.compare%", "icon": "winc:diff", "when": {"projectFiles": [".svn"], "remote": true}},
       {
         "command": "main:lizhian.svn.history",
         "where": ["file", "tab", "editor"],
@@ -789,8 +798,11 @@
       },
       {"command": "blame", "where": ["file", "tab", "editor"], "icon": "winc:list", "when": {"projectFiles": [".svn"]}},
       {"command": "stage", "where": ["file", "tab", "editor"], "icon": "winc:git-commit", "when": {"projectFiles": [".svn"], "remote": false}},
+      {"command": "main:lizhian.svn.remote-stage", "where": ["file", "tab", "editor"], "title": "%cmd.stage%", "icon": "winc:git-commit", "when": {"projectFiles": [".svn"], "remote": true}},
       {"command": "unstage", "where": ["file", "tab", "editor"], "icon": "winc:restart", "when": {"projectFiles": [".svn"], "remote": false}},
+      {"command": "main:lizhian.svn.remote-unstage", "where": ["file", "tab", "editor"], "title": "%cmd.unstage%", "icon": "winc:restart", "when": {"projectFiles": [".svn"], "remote": true}},
       {"command": "revert", "where": ["file", "tab", "editor"], "icon": "winc:warning", "when": {"projectFiles": [".svn"], "remote": false}},
+      {"command": "main:lizhian.svn.remote-revert", "where": ["file", "tab", "editor"], "title": "%cmd.revert%", "icon": "winc:warning", "when": {"projectFiles": [".svn"], "remote": true}},
       {"command": "merge", "where": ["file", "tab", "editor"], "icon": "winc:layers", "when": {"projectFiles": [".svn"], "remote": false}},
       {"command": "resolve", "where": ["file", "tab", "editor"], "icon": "winc:check", "when": {"projectFiles": [".svn"], "remote": false}},
       {"command": "add", "where": ["file", "folder"], "icon": "winc:file", "when": {"projectFiles": [".svn"]}},
@@ -804,7 +816,8 @@
         "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"]},
         "title": "%input.scope%"
       },
-      {"command": "update", "where": ["project"], "icon": "winc:download", "when": {"projectFiles": [".svn"]}},
+      {"command": "update", "where": ["project"], "icon": "winc:download", "when": {"projectFiles": [".svn"], "remote": false}},
+      {"command": "main:lizhian.svn.remote-update", "where": ["project"], "title": "%cmd.update%", "icon": "winc:download", "when": {"projectFiles": [".svn"], "remote": true}},
       {
         "command": "main:lizhian.svn.log",
         "where": ["project"],
@@ -864,6 +877,8 @@
         "platforms": ["windows", "linux"],
         "when": {"projectFiles": [".svn/wc.db", "*/.svn/wc.db", "*/*/.svn/wc.db", "*/*/*/.svn/wc.db", "*/*/*/*/.svn/wc.db", "*/*/*/*/*/.svn/wc.db", "*/*/*/*/*/*/.svn/wc.db"], "settings": {"gitKeys": true}}
       },
+      {"command": "main:lizhian.svn.remote-update", "key": "cmd+t", "platforms": ["macos"], "when": {"projectFiles": [".svn"], "remote": true, "settings": {"gitKeys": true}}},
+      {"command": "main:lizhian.svn.remote-update", "key": "ctrl+t", "platforms": ["windows", "linux"], "when": {"projectFiles": [".svn"], "remote": true, "settings": {"gitKeys": true}}},
       {"command": "update", "key": "cmd+t", "platforms": ["macos"], "when": {"projectFiles": [".svn"], "remote": false, "settings": {"gitKeys": true}}},
       {
         "command": "update",

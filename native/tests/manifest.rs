@@ -50,7 +50,19 @@ fn translations_and_ui_references() {
     assert_eq!(commands.len(), items(ui, "commands").len());
     let mut targets: BTreeSet<String> = commands.keys().map(|s| s.to_string()).collect();
     targets.insert("page:lizhian.svn.svn".into());
-    for name in ["commit", "scope", "log", "history", "info", "search"] {
+    for name in [
+        "commit",
+        "scope",
+        "log",
+        "history",
+        "info",
+        "search",
+        "remote-compare",
+        "remote-stage",
+        "remote-unstage",
+        "remote-revert",
+        "remote-update",
+    ] {
         targets.insert(format!("main:lizhian.svn.{name}"));
     }
     assert!(ui.get("dialogs").is_none());
@@ -178,8 +190,29 @@ fn scoped_process_permissions_and_command_safety() {
     assert_eq!(find("info-remote")["output"], "newDocument");
     assert_eq!(find("info-remote")["when"]["remote"], true);
     for bar in ["toolbar", "tabBar", "statusBar"] {
-        assert!(buttons.iter().filter(|b| b["where"] == bar).count() <= 4);
+        for remote in [false, true] {
+            assert!(
+                buttons
+                    .iter()
+                    .filter(|b| b["where"] == bar
+                        && (b["when"]["remote"].is_null() || b["when"]["remote"] == remote))
+                    .count()
+                    <= 4
+            );
+        }
     }
+    // The old remote Update toolbar button keeps working, but it now routes
+    // through the guarded sidebar action rather than a separate CLI command.
+    assert!(
+        buttons
+            .iter()
+            .any(|b| b["command"] == "main:lizhian.svn.remote-update"
+                && b["where"] == "toolbar"
+                && b["when"]["remote"] == true)
+    );
+    assert!(buttons.iter().any(|b| b["command"] == "update"
+        && b["where"] == "toolbar"
+        && b["when"]["remote"] == false));
 }
 
 #[test]
@@ -193,7 +226,10 @@ fn keys_follow_git_on_each_platform_and_target_the_sidebar() {
     {
         let command = field(item, "command");
         let paths = &item["when"]["projectFiles"];
-        if command.starts_with("page:") || command.starts_with("main:") {
+        if command.starts_with("main:lizhian.svn.remote-") {
+            assert_eq!(paths, &json!([".svn"]));
+            assert_eq!(item["when"]["remote"], true);
+        } else if command.starts_with("page:") || command.starts_with("main:") {
             assert_eq!(paths[0], ".svn/wc.db");
             assert_eq!(paths[1], "*/.svn/wc.db");
             assert!(item["when"]["remote"].is_null());
@@ -208,10 +244,16 @@ fn keys_follow_git_on_each_platform_and_target_the_sidebar() {
         ("windows", "ctrl", "alt"),
     ] {
         let mut keys = BTreeMap::new();
+        let mut remote_keys = BTreeMap::new();
         for b in bindings {
             if items(b, "platforms").contains(&json!(system)) {
                 assert_eq!(b["when"]["settings"], json!({"gitKeys":true}));
-                assert!(keys.insert(field(b, "key"), field(b, "command")).is_none());
+                let map = if b["when"]["remote"] == true {
+                    &mut remote_keys
+                } else {
+                    &mut keys
+                };
+                assert!(map.insert(field(b, "key"), field(b, "command")).is_none());
             }
         }
         let key = |k: String| keys.get(k.as_str()).copied().unwrap_or("");
@@ -222,5 +264,10 @@ fn keys_follow_git_on_each_platform_and_target_the_sidebar() {
         assert_eq!(key(format!("{cmd}+t")), "update");
         assert_eq!(key(format!("{cmd}+alt+z")), "rollback");
         assert_eq!(keys.len(), 6);
+        assert_eq!(
+            remote_keys.get(format!("{cmd}+t").as_str()),
+            Some(&"main:lizhian.svn.remote-update")
+        );
+        assert_eq!(remote_keys.len(), 1);
     }
 }
