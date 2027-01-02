@@ -65,6 +65,14 @@ impl Svn {
         target: &str,
         revisions: &mut std::collections::HashMap<String, String>,
     ) -> Result<Vec<Row>> {
+        self.changes_detailed(target, revisions, &mut std::collections::HashMap::new())
+    }
+    pub(super) fn changes_detailed(
+        &self,
+        target: &str,
+        revisions: &mut std::collections::HashMap<String, String>,
+        details: &mut std::collections::HashMap<String, (String, bool)>,
+    ) -> Result<Vec<Row>> {
         let depth = if target == "." { "infinity" } else { "empty" };
         let xml = self.xml(&[
             "status",
@@ -75,13 +83,21 @@ impl Svn {
             "--",
             &peg(target),
         ])?;
-        self.parse_status(&xml, revisions)
+        self.parse_status_detailed(&xml, revisions, details)
     }
 
     pub(super) fn parse_status(
         &self,
         xml: &str,
         revisions: &mut std::collections::HashMap<String, String>,
+    ) -> Result<Vec<Row>> {
+        self.parse_status_detailed(xml, revisions, &mut std::collections::HashMap::new())
+    }
+    pub(super) fn parse_status_detailed(
+        &self,
+        xml: &str,
+        revisions: &mut std::collections::HashMap<String, String>,
+        details: &mut std::collections::HashMap<String, (String, bool)>,
     ) -> Result<Vec<Row>> {
         let document = Document::parse(xml)?;
         let mut rows = Vec::new();
@@ -115,28 +131,37 @@ impl Svn {
                         _ => continue,
                     }
                 };
-                rows.push((
-                    {
-                        let name = entry.attribute("path").context("Missing entry path")?;
-                        if let Some(remote) = &self.remote {
-                            let name = remote.relative(name)?;
-                            if let Some(rev) = wc.attribute("revision") {
-                                revisions.insert(name.clone(), rev.into());
-                            }
-                            name
-                        } else {
-                            normalized(name)
-                        }
-                    },
-                    code.into(),
-                    listing.into(),
-                ));
+                let raw = entry.attribute("path").context("Missing entry path")?;
+                let name = if let Some(remote) = &self.remote {
+                    let name = remote.relative(raw)?;
+                    if let Some(rev) = wc.attribute("revision") {
+                        revisions.insert(name.clone(), rev.into());
+                    }
+                    name
+                } else {
+                    normalized(raw)
+                };
+                let text = wc.attribute("item") == Some("conflicted");
+                let prop = wc.attribute("props") == Some("conflicted");
+                let tree = wc.attribute("tree-conflicted") == Some("true");
+                let kind = match (text, prop, tree) {
+                    (true, false, false) => "text",
+                    (false, true, false) => "property",
+                    (false, false, true) => "tree",
+                    (false, false, false) => "",
+                    _ => "mixed",
+                };
+                details.insert(
+                    name.clone(),
+                    (kind.into(), wc.attribute("props") == Some("modified")),
+                );
+                rows.push((name, code.into(), listing.into()));
             }
         }
         Ok(rows)
     }
 
-    pub(super) fn change(&self, name: &str) -> Result<Option<Row>> {
+    pub(crate) fn change(&self, name: &str) -> Result<Option<Row>> {
         Ok(self.changes(name)?.into_iter().find(|r| r.0 == name))
     }
 

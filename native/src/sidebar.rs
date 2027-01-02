@@ -1,4 +1,5 @@
 //! One Winc main process per editor window. Only this loop mutates the working copy.
+mod editor_ops;
 mod history;
 mod incoming;
 mod marks;
@@ -283,6 +284,7 @@ struct Sidebar {
     pending_remote_action: Option<(String, Option<String>)>,
     show_page_request: Option<u64>,
     marks: marks::Marks,
+    editor_ops: editor_ops::EditorOps,
     connected: bool,
 }
 
@@ -330,6 +332,7 @@ impl Sidebar {
     }
     fn workspace(&mut self, place: &Value) -> Result<()> {
         self.marks.clear()?;
+        self.editor_ops.clear()?;
         *self = Self {
             epoch: self.epoch,
             open: self.open,
@@ -340,6 +343,7 @@ impl Sidebar {
             limit: self.limit,
             connected: true,
             marks: std::mem::take(&mut self.marks),
+            editor_ops: std::mem::take(&mut self.editor_ops),
             ..Self::default()
         };
         self.remote = remote::Remote::new(&place["remote"], self.epoch);
@@ -352,14 +356,16 @@ impl Sidebar {
         {
             self.workspace.folder = PathBuf::from(path);
         }
-        if self.marks.active() && !self.open {
-            if self.remote.is_some() {
+        if (self.marks.active() || self.editor_ops.active()) && !self.open {
+            if self.remote.is_some() && self.marks.active() {
                 self.scan_at = Some(Instant::now());
-            } else {
+            } else if self.remote.is_none() {
                 self.discover();
-                self.watch_local()?;
-                if self.refresh_marks().is_err() {
-                    self.marks.clear()?;
+                if self.marks.active() {
+                    self.watch_local()?;
+                    if self.refresh_marks().is_err() {
+                        self.marks.clear()?;
+                    }
                 }
             }
         }
@@ -471,6 +477,23 @@ impl Sidebar {
     fn event(&mut self, method: &str, p: &Value) -> Result<bool> {
         if matches!(
             method,
+            "winc/documentOpened"
+                | "winc/documentChanged"
+                | "winc/documentSaved"
+                | "winc/documentClosed"
+        ) && self.backend.is_some()
+            && (self.remote.is_none() || self.connected)
+        {
+            let svn = self.svn();
+            self.editor_ops
+                .handle_document_event(method, p, &svn, &self.root, self.epoch)?;
+        }
+        if method == "winc/filesChanged" && self.remote.is_none() {
+            self.editor_ops.invalidate_marks()?;
+        }
+
+        if matches!(
+            method,
             "winc/pageClosed" | "winc/connectionChanged" | "winc/action"
         ) || (method == "winc/change" && p["id"] == "tabs")
         {
@@ -483,9 +506,14 @@ impl Sidebar {
                 self.limit = s["logLimit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
                 if method == "winc/initialize" {
                     self.marks.initialize(p);
+                    self.editor_ops.initialize(p);
                     self.workspace(&p["workspace"])?;
                 } else {
                     self.marks.enabled = s["explorerMarks"] == true;
+                    self.editor_ops.settings(p)?;
+                    if self.editor_ops.active() && self.remote.is_none() && self.backend.is_none() {
+                        self.discover();
+                    }
                     if !self.marks.active() {
                         self.marks.clear()?;
                     } else if self.remote.is_some() && self.connected {
@@ -511,6 +539,7 @@ impl Sidebar {
                 let lost = p["state"] != "connected";
                 self.connected = !lost;
                 self.marks.clear()?;
+                self.editor_ops.clear()?;
                 self.pending_remote_action = None;
                 self.show_page_request = None;
                 self.stage.cancel();
@@ -568,13 +597,58 @@ impl Sidebar {
             }
             "winc/action" => {
                 let action = p["action"].as_str().unwrap_or_default();
+                if action == "remote-compare" {
+                    let r = self
+                        .remote
+                        .as_ref()
+                        .filter(|_| self.connected)
+                        .context(t("remote.failed"))?;
+                    let name = self
+                        .editor_path(&p["context"])
+                        .filter(|v| v != ".")
+                        .context(t("script.outsideProject"))?;
+                    let svn = self.svn();
+                    let row =
+                        svn.change(&name)?
+                            .unwrap_or((name.clone(), " ".into(), String::new()));
+                    if !matches!(row.1.as_str(), "D" | "!") {
+                        let meta = r.metadata(std::iter::once(name.as_str()))?;
+                        ensure!(
+                            meta.get(&name).is_some_and(|m| m.0 == 0x8000),
+                            t("script.regularFile")
+                        );
+                    }
+                    self.compare(row)?;
+                    return Ok(false);
+                }
+                if action == "remote-rollback" {
+                    ensure!(self.remote.is_some() && self.connected, t("remote.failed"));
+                    let svn = self.svn();
+                    let result =
+                        self.editor_ops
+                            .revert_hunk(&svn, &self.root, self.epoch, &p["context"]);
+                    if let Err(e) = result {
+                        send(
+                            "winc/notify",
+                            json!({"message":e.to_string(),"level":"error"}),
+                        )?;
+                    }
+                    return Ok(false);
+                }
                 let remote_action = action.strip_prefix("remote-");
                 if remote_action.is_some() && (self.remote.is_none() || !self.connected) {
                     return Ok(false);
                 }
                 let tab = match action {
-                    "commit" | "scope" | "changes" | "remote-compare" | "remote-stage"
-                    | "remote-unstage" | "remote-revert" | "remote-update" => 0,
+                    "commit"
+                    | "scope"
+                    | "changes"
+                    | "remote-compare"
+                    | "remote-stage"
+                    | "remote-unstage"
+                    | "remote-revert"
+                    | "remote-update"
+                    | "remote-resolve-working" => 0,
                     "log" | "search" => 1,
                     "history" => 2,
                     "info" => 3,
@@ -775,6 +849,12 @@ impl Sidebar {
                     text(t("info.title")),
                     icon("refresh", "panel.refresh", "refresh"),
                 ]));
+                nodes.push(text(&format!(
+                    "{}: {} · {}",
+                    t("info.build"),
+                    env!("CARGO_PKG_VERSION"),
+                    option_env!("WINC_SVN_BUILD_ID").unwrap_or("unidentified-source-build")
+                )));
                 if let Some(body) = self.info["text"].as_str() {
                     nodes.push(
                         json!({"type":"box","id":"report","grow":true,"children":[text(body)]}),
@@ -793,6 +873,9 @@ impl Sidebar {
                     self.remote.is_some(),
                     self.changes_width,
                     self.marks.native_menus.then_some(token.as_str()),
+                    self.marks
+                        .multi_tree
+                        .then_some((self.marks.tree_limit, self.marks.tree_depth)),
                 );
             }
         }

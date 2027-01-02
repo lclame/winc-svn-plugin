@@ -1,13 +1,12 @@
 use super::{Svn, child_text, decode, peg, t, unquote};
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDate};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use roxmltree::Document;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
-#[cfg(any(windows, test))]
 use std::sync::atomic::Ordering;
 
 /// Action, repository path, copy source, source revision.
@@ -160,10 +159,149 @@ impl Entry {
     }
 }
 
+/// Parse explicit filters without changing the legacy keyword and rNN syntax.
+pub(crate) enum LogQuery {
+    Keyword(String),
+    Structured(LogFilter),
+}
+
+#[derive(Default)]
+pub(crate) struct LogFilter {
+    author: Option<String>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    path: Option<String>,
+    text: Option<String>,
+}
+
+impl LogQuery {
+    pub fn parse(query: &str) -> Result<Self> {
+        let recognized = ["author:", "from:", "to:", "path:", "text:"];
+        let trimmed = query.trim();
+        if !recognized.iter().any(|prefix| trimmed.starts_with(prefix)) {
+            return Ok(Self::Keyword(query.to_lowercase()));
+        }
+        let invalid = || anyhow::anyhow!(t("log.invalidFilter"));
+        let mut f = LogFilter::default();
+        let date = |v: &str| -> Result<NaiveDate> {
+            let d = NaiveDate::parse_from_str(v, "%Y-%m-%d").map_err(|_| invalid())?;
+            ensure!(
+                d.format("%Y-%m-%d").to_string() == v,
+                t("log.invalidFilter")
+            );
+            Ok(d)
+        };
+        for clause in trimmed.split(';') {
+            let (name, value) = clause.split_once(':').ok_or_else(invalid)?;
+            let value = value.trim();
+            ensure!(
+                !value.is_empty() && !value.chars().any(char::is_control),
+                t("log.invalidFilter")
+            );
+            match name.trim() {
+                "author" if f.author.is_none() => f.author = Some(value.into()),
+                "from" if f.from.is_none() => f.from = Some(date(value)?),
+                "to" if f.to.is_none() => f.to = Some(date(value)?),
+                "path" if f.path.is_none() => {
+                    let path = value.strip_suffix('/').unwrap_or(value);
+                    ensure!(
+                        value.starts_with('/')
+                            && !value.contains('\\')
+                            && !value.contains("//")
+                            && !path.split('/').any(|s| matches!(s, "." | "..")),
+                        t("log.invalidFilter")
+                    );
+                    f.path = Some(if path.is_empty() {
+                        "/".into()
+                    } else {
+                        path.into()
+                    });
+                }
+                "text" if f.text.is_none() => f.text = Some(value.to_lowercase()),
+                _ => return Err(invalid()),
+            }
+        }
+        ensure!(
+            !matches!((f.from, f.to), (Some(a), Some(b)) if a > b),
+            t("log.invalidFilter")
+        );
+        Ok(Self::Structured(f))
+    }
+
+    pub fn matches(&self, entry: &Entry) -> bool {
+        match self {
+            Self::Keyword(query) => entry.matches(query),
+            Self::Structured(f) => f.matches(entry),
+        }
+    }
+}
+
+impl LogFilter {
+    fn matches(&self, entry: &Entry) -> bool {
+        if self
+            .author
+            .as_ref()
+            .is_some_and(|name| name != &entry.author)
+        {
+            return false;
+        }
+        if self.from.is_some() || self.to.is_some() {
+            // Use the same local calendar date as the displayed log timestamp.
+            let Some(date) = entry
+                .date
+                .get(..10)
+                .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            else {
+                return false;
+            };
+            if self.from.is_some_and(|d| date < d) || self.to.is_some_and(|d| date > d) {
+                return false;
+            }
+        }
+        if self.path.as_ref().is_some_and(|path| {
+            !entry.paths.iter().any(|p| {
+                path == "/"
+                    || &p.1 == path
+                    || p.1
+                        .strip_prefix(path)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            })
+        }) {
+            return false;
+        }
+        self.text.as_ref().is_none_or(|text| entry.matches(text))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Log {
     relative: Option<String>,
     paths: HashMap<u64, Vec<Change>>,
+    filtered: Option<FilterCursor>,
+}
+
+// Cache at most one unconsumed XML page of matches so clicking Older
+// does not re-read a batch already scanned by a previous filtered request.
+struct FilterCursor {
+    query: String,
+    target: String,
+    next_before: Option<u64>,
+    emitted_before: Option<u64>,
+    exhausted: bool,
+    relative: Option<String>,
+    pending: VecDeque<Entry>,
+}
+
+fn follow_path(entry: &mut Entry, relative: &mut Option<String>) {
+    entry.selected = entry
+        .paths
+        .iter()
+        .position(|p| Some(&p.1) == relative.as_ref());
+    if let Some(i) = entry.selected
+        && !entry.paths[i].2.is_empty()
+    {
+        *relative = Some(entry.paths[i].2.clone());
+    }
 }
 
 impl Log {
@@ -177,6 +315,63 @@ impl Log {
     ) -> Result<Value> {
         let before = request["before"].as_u64();
         let query = request["query"].as_str().unwrap();
+        if let LogQuery::Structured(filter) = LogQuery::parse(query)? {
+            if before.is_none() {
+                let relative = if target != "." {
+                    Some(unquote(
+                        svn.item("relative-url", target)?.trim_start_matches('^'),
+                    )?)
+                } else {
+                    None
+                };
+                self.paths.clear();
+                self.filtered = Some(FilterCursor {
+                    query: query.into(),
+                    target: target.into(),
+                    next_before: None,
+                    emitted_before: None,
+                    exhausted: false,
+                    relative,
+                    pending: VecDeque::new(),
+                });
+            }
+            let cursor = self.filtered.as_mut().context(t("panel.stale"))?;
+            ensure!(
+                cursor.query == query && cursor.target == target && cursor.emitted_before == before,
+                t("panel.stale")
+            );
+            while cursor.pending.len() <= limit
+                && !cursor.exhausted
+                && !cancel.load(Ordering::Relaxed)
+            {
+                let (page, more) =
+                    svn.read_log(target, limit.max(200), "", cursor.next_before, true, cancel)?;
+                cursor.exhausted = !more || page.is_empty();
+                if let Some(last) = page.last() {
+                    cursor.next_before = Some(last.revision);
+                }
+                for mut entry in page {
+                    // Follow copies even through revisions omitted by the filter.
+                    follow_path(&mut entry, &mut cursor.relative);
+                    if filter.matches(&entry) {
+                        cursor.pending.push_back(entry);
+                    }
+                }
+            }
+            let mut entries = Vec::new();
+            while entries.len() < limit {
+                let Some(entry) = cursor.pending.pop_front() else {
+                    break;
+                };
+                cursor.emitted_before = Some(entry.revision);
+                self.paths.insert(entry.revision, entry.paths.clone());
+                entries.push(entry);
+            }
+            return Ok(
+                json!({"entries":entries,"more":!cursor.pending.is_empty() || !cursor.exhausted}),
+            );
+        }
+        self.filtered = None;
         let (mut entries, more) = svn.read_log(target, limit, query, before, true, cancel)?;
         if before.is_none() {
             self.paths.clear();
@@ -188,15 +383,7 @@ impl Log {
             };
         }
         for entry in &mut entries {
-            entry.selected = entry
-                .paths
-                .iter()
-                .position(|p| Some(&p.1) == self.relative.as_ref());
-            if let Some(i) = entry.selected
-                && !entry.paths[i].2.is_empty()
-            {
-                self.relative = Some(entry.paths[i].2.clone());
-            }
+            follow_path(entry, &mut self.relative);
             self.paths.insert(entry.revision, entry.paths.clone());
         }
         Ok(json!({"entries": entries, "more": more}))
@@ -228,6 +415,12 @@ impl Svn {
         verbose: bool,
         _cancel: &AtomicBool,
     ) -> Result<(Vec<Entry>, bool)> {
+        if let LogQuery::Structured(filter) = LogQuery::parse(query)? {
+            // SVN --search would match across author, message and path and cannot
+            // enforce the AND/category semantics. Scan bounded verbose XML pages
+            // on the original target instead, without sending filter text on argv.
+            return self.scan_log_filter(target, limit, before, _cancel, |e| filter.matches(e));
+        }
         // A Windows client may convert argv to its ANSI code page. For those
         // queries match UTF-8 XML pages without ever putting the query on argv.
         #[cfg(windows)]
@@ -323,15 +516,28 @@ impl Svn {
         target: &str,
         limit: usize,
         query: &str,
-        mut before: Option<u64>,
+        before: Option<u64>,
         cancel: &AtomicBool,
     ) -> Result<(Vec<Entry>, bool)> {
         let needle = query.to_lowercase();
+        self.scan_log_filter(target, limit, before, cancel, |e| e.matches(&needle))
+    }
+
+    fn scan_log_filter(
+        &self,
+        target: &str,
+        limit: usize,
+        mut before: Option<u64>,
+        cancel: &AtomicBool,
+        matches: impl Fn(&Entry) -> bool,
+    ) -> Result<(Vec<Entry>, bool)> {
         let mut entries = Vec::new();
         while entries.len() <= limit && !cancel.load(Ordering::Relaxed) {
             let (page, more) = self.read_log(target, limit.max(200), "", before, true, cancel)?;
-            before = page.last().map(|e| e.revision);
-            entries.extend(page.into_iter().filter(|e| e.matches(&needle)));
+            let Some(last) = page.last() else { break };
+            // The next request starts at last-1, never scans the same page.
+            before = Some(last.revision);
+            entries.extend(page.into_iter().filter(&matches));
             if !more {
                 break;
             }
@@ -441,4 +647,67 @@ fn encoded_letter(path: &str) -> Option<(char, usize)> {
         .ok()?;
     let c = text.chars().next()?;
     (text.len() == size / 3 && !c.is_ascii() && c.escape_debug().count() == 1).then_some((c, size))
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn sample() -> Entry {
+        Entry {
+            revision: 12,
+            author: "alice".into(),
+            date: "2026-12-15 10:00:00".into(),
+            timestamp: None,
+            message: "Fixed issue".into(),
+            paths: vec![(
+                "M".into(),
+                "/trunk/src/main.rs".into(),
+                String::new(),
+                String::new(),
+            )],
+            directories: vec![],
+            selected: None,
+        }
+    }
+
+    #[test]
+    fn explicit_filters_are_case_sensitive_exact_fields_and_inclusive_dates() {
+        let e = sample();
+        for query in [
+            "author:alice; from:2026-12-15; to:2026-12-15; path:/trunk/src; text:FIX",
+            "path:/trunk/src/main.rs",
+            "path:/trunk/",
+            "path:/",
+            "r12",
+            "fixed",
+        ] {
+            assert!(LogQuery::parse(query).unwrap().matches(&e), "{query}");
+        }
+        for query in [
+            "author:Alice",
+            "author:ali",
+            "path:/trunk/sr",
+            "path:/trunk/src/else",
+            "from:2026-12-16",
+            "to:2026-12-14",
+            "path:/trunk/src; text:missing",
+        ] {
+            assert!(!LogQuery::parse(query).unwrap().matches(&e), "{query}");
+        }
+        for query in [
+            "author:",
+            "author:alice; author:bob",
+            "from:2026-02-30",
+            "from:2026-2-01",
+            "from:2026-12-31; to:2026-12-01",
+            "path:trunk",
+            "path:/trunk/../private",
+            "path:/trunk//src",
+            "author:alice; wrong:value",
+            "author:alice;",
+        ] {
+            assert!(LogQuery::parse(query).is_err(), "{query}");
+        }
+    }
 }

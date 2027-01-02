@@ -267,10 +267,11 @@ impl Backend {
     fn snapshot(&mut self, single: Option<&str>, status: Option<&str>) -> Result<Value> {
         let svn = &self.svn;
         let mut revisions = HashMap::new();
+        let mut details = HashMap::new();
         let mut rows = if let Some(xml) = status {
-            svn.parse_status(xml, &mut revisions)?
+            svn.parse_status_detailed(xml, &mut revisions, &mut details)?
         } else {
-            svn.changes_with_revisions(single.unwrap_or("."), &mut revisions)?
+            svn.changes_detailed(single.unwrap_or("."), &mut revisions, &mut details)?
         };
         let mut old_counts = HashMap::new();
         let mut location = String::new();
@@ -419,7 +420,8 @@ impl Backend {
             let checkable = file
                 && (group == STAGED
                     || (group.is_empty() && (tracked(code) || matches!(code.as_str(), "?" | "!"))));
-            groups[index].1.push(json!({"row":row, "file":file, "folder":folder, "checkable":checkable, "counts":counts.get(name)}));
+            let (conflict, props) = details.get(name).cloned().unwrap_or_default();
+            groups[index].1.push(json!({"row":row, "file":file, "folder":folder, "checkable":checkable, "counts":counts.get(name),"conflict":conflict,"props":props}));
         }
         if let Some(name) = single {
             self.rows.retain(|r| r.0 != name);

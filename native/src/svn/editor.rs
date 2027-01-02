@@ -47,6 +47,82 @@ fn readonly(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 impl Svn {
+    /// BASE for editing and line markers must remain strict raw UTF-8. The
+    /// GBK preview decoder is intentionally not a source of editable content.
+    pub(crate) fn raw_base_utf8(&self, name: &str) -> Result<String> {
+        let name = self.local_path(name)?;
+        ensure!(name != ".", t("script.regularFile"));
+        if let Some(r) = &self.remote {
+            r.validate_targets(std::iter::once((name.as_str(), "M")))?;
+        } else {
+            ensure!(self.root.join(&name).is_file(), t("script.regularFile"));
+        }
+        let state = self.change(&name)?;
+        ensure!(
+            state
+                .as_ref()
+                .is_none_or(|r| matches!(r.1.as_str(), "M" | " ")),
+            t("script.utf8Only")
+        );
+        let props = self.xml(&[
+            "proplist",
+            "--xml",
+            "--verbose",
+            "--depth",
+            "empty",
+            "--",
+            &peg(&name),
+        ])?;
+        let document = Document::parse(&props)?;
+        for property in document
+            .descendants()
+            .filter(|n| n.has_tag_name("property"))
+        {
+            let k = property.attribute("name").unwrap_or("");
+            ensure!(
+                !matches!(k, "svn:special" | "svn:keywords")
+                    && (k != "svn:mime-type"
+                        || property.text().is_some_and(|v| v.starts_with("text/"))),
+                t("script.utf8Only")
+            );
+        }
+        let bytes = if self.remote.is_some() {
+            self.run(&["cat", "-r", "BASE", "--", &peg(&name)])?
+        } else {
+            // A small working file may have a very large pristine BASE. Do
+            // not allocate an unbounded stdout in the optional line marker.
+            use std::io::Read;
+            let mut command = program("svn")?;
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if *super::MISSING_LOCALE {
+                command.env("LC_ALL", "C.UTF-8");
+            }
+            let mut child = command
+                .current_dir(&self.root)
+                .args(["--non-interactive", "cat", "-r", "BASE", "--", &peg(&name)])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let mut bytes = Vec::new();
+            let read = child
+                .stdout
+                .take()
+                .unwrap()
+                .take(128 * 1024 + 1)
+                .read_to_end(&mut bytes);
+            if read.is_err() || bytes.len() > 128 * 1024 {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(t("script.utf8Only"));
+            }
+            ensure!(child.wait()?.success(), t("script.utf8Only"));
+            bytes
+        };
+        let text = String::from_utf8(bytes).context(t("script.utf8Only"))?;
+        ensure!(!text.contains(['\0', '\u{fffd}']), t("script.utf8Only"));
+        Ok(text)
+    }
+
     /// Return the pristine content and whether the working side is absent.
     pub fn compare_sides(
         &self,
@@ -136,6 +212,117 @@ impl Svn {
         Ok(editor)
     }
 
+    /// SVN supplies the actual pre-update BASE, local MINE and incoming THEIRS
+    /// backup names. Do not substitute current BASE, conflict-marked WC or HEAD.
+    pub(crate) fn text_conflict_sources(&self, name: &str) -> Result<[String; 3]> {
+        let name = self.local_path(name)?;
+        let xml = self.xml(&["info", "--xml", "--", &peg(&name)])?;
+        let doc = Document::parse(&xml)?;
+        let conflicts: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("conflict") || n.has_tag_name("tree-conflict"))
+            .collect();
+        ensure!(
+            conflicts.len() == 1
+                && conflicts[0].has_tag_name("conflict")
+                && conflicts[0].attribute("type") == Some("text"),
+            t("script.textConflictOnly")
+        );
+        let conflict = conflicts[0];
+        let source = |tag| -> Result<String> {
+            let raw = child_text(conflict, tag);
+            ensure!(!raw.is_empty(), t("script.missingConflictFiles"));
+            let path = self.local_path(raw)?;
+            ensure!(
+                path != "." && path != name,
+                t("script.missingConflictFiles")
+            );
+            Ok(path)
+        };
+        let paths = [
+            source("prev-base-file")?,
+            source("prev-wc-file")?,
+            source("cur-base-file")?,
+        ];
+        ensure!(
+            paths[0] != paths[1] && paths[0] != paths[2] && paths[1] != paths[2],
+            t("script.missingConflictFiles")
+        );
+        Ok(paths)
+    }
+
+    pub(crate) fn resolve_review(&self, name: &str, saved: &str) -> Result<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::io::Read;
+        let sources = self.text_conflict_sources(name)?;
+        Self::check_conflict_markers(saved.as_bytes())?;
+        let mut hash = DefaultHasher::new();
+        self.review_stamp(&vec![(name.to_owned(), "C".into())])?
+            .hash(&mut hash);
+        // Resolve may remove the three conflict artifacts. Refuse if a
+        // different client changed or replaced any artifact during review.
+        if let Some(r) = &self.remote {
+            r.validate_targets(std::iter::once((name, "C")))?;
+            let meta = r.metadata(sources.iter().map(String::as_str))?;
+            for source in &sources {
+                let entry = meta.get(source).context(t("conflict.sourceChanged"))?;
+                ensure!(
+                    entry.0 == 0x8000 && entry.1 <= 256 * 1024,
+                    t("conflict.utf8")
+                );
+                source.hash(&mut hash);
+                entry.hash(&mut hash);
+            }
+        } else {
+            for source in &sources {
+                let file = self.root.join(source);
+                let meta = file.symlink_metadata()?;
+                ensure!(
+                    meta.is_file() && meta.len() <= 256 * 1024,
+                    t("conflict.utf8")
+                );
+                let mut bytes = Vec::new();
+                fs::File::open(file)?
+                    .take(256 * 1024 + 1)
+                    .read_to_end(&mut bytes)?;
+                ensure!(bytes.len() <= 256 * 1024, t("conflict.utf8"));
+                source.hash(&mut hash);
+                bytes.hash(&mut hash);
+            }
+        }
+        Ok(hash.finish())
+    }
+
+    pub(crate) fn resolve_reviewed(&self, name: &str, saved: &str, stamp: u64) -> Result<()> {
+        ensure!(
+            self.resolve_review(name, saved)? == stamp,
+            t("conflict.sourceChanged")
+        );
+        self.run(&[
+            "resolve",
+            "--accept",
+            "working",
+            "--depth",
+            "empty",
+            "--",
+            &peg(name),
+        ])?;
+        Ok(())
+    }
+
+    fn check_conflict_markers(bytes: &[u8]) -> Result<()> {
+        for line in bytes.split(|c| *c == b'\n') {
+            if matches!(
+                line.get(..7),
+                Some(b"<<<<<<<" | b">>>>>>>" | b"|||||||" | b"=======")
+            ) && line.get(7).is_none_or(u8::is_ascii_whitespace)
+            {
+                bail!(t("script.conflictMarkers"));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn resolve(&self, name: &str) -> Result<Vec<u8>> {
         let xml = self.xml(&["info", "--xml", "--", &peg(name)])?;
         let document = Document::parse(&xml)?;
@@ -149,15 +336,7 @@ impl Svn {
                 && conflicts[0].attribute("type") == Some("text"),
             t("script.textConflictOnly")
         );
-        for line in fs::read(self.root.join(name))?.split(|c| *c == b'\n') {
-            if matches!(
-                line.get(..7),
-                Some(b"<<<<<<<" | b">>>>>>>" | b"|||||||" | b"=======")
-            ) && line.get(7).is_none_or(u8::is_ascii_whitespace)
-            {
-                bail!(t("script.conflictMarkers"))
-            }
-        }
+        Self::check_conflict_markers(&fs::read(self.root.join(name))?)?;
         self.run(&[
             "resolve",
             "--accept",

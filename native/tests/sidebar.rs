@@ -1091,6 +1091,15 @@ fn splitter_highlights_on_hover_and_drag_without_reloading() {
 // Simulate Winc's transport only. Execute SVN against a disposable real repository.
 impl Host {
     fn ssh(&mut self, repo: &Repo, until: &str) -> Value {
+        self.ssh_with(repo, until, |_| None)
+    }
+
+    fn ssh_with(
+        &mut self,
+        repo: &Repo,
+        until: &str,
+        mut respond: impl FnMut(&Value) -> Option<Value>,
+    ) -> Value {
         loop {
             let m = self
                 .out
@@ -1107,6 +1116,9 @@ impl Host {
                 return m;
             }
             if m["method"] != "winc/run" {
+                if let Some(result) = respond(&m) {
+                    self.write_message(json!({"jsonrpc":"2.0","id":m["id"],"result":result}));
+                }
                 continue;
             }
             let p = &m["params"];
@@ -1182,7 +1194,12 @@ impl Host {
                     "{args:?}: {}",
                     String::from_utf8_lossy(&result.stderr)
                 );
-                String::from_utf8_lossy(&result.stdout).into_owned()
+                let text = String::from_utf8_lossy(&result.stdout).into_owned();
+                if args.contains(&"--xml") {
+                    text.replace(repo.wc.to_str().unwrap(), "/work dir")
+                } else {
+                    text
+                }
             };
             self.write_message(json!({"jsonrpc":"2.0","id":m["id"],"result":{
                 "code":0,"stdout":out,"stderr":"","stdoutTruncated":false,"stderrTruncated":false,"timedOut":false
@@ -1959,4 +1976,265 @@ fn property_comparison_is_read_only_and_shows_working_values() {
         repo.svn(&["propget", "test:mode", "other.txt"]).trim(),
         "after"
     );
+}
+
+fn rev49_capabilities() -> Value {
+    let mut caps = modern_capabilities();
+    caps["revision"] = json!(49);
+    caps["nodeProperties"]["tree"] = json!(["selected", "items.items", "items.menu", "menus"]);
+    caps["limits"]["treeItems"] = json!(5000);
+    caps["limits"]["treeDepth"] = json!(32);
+    caps
+}
+fn tree_item<'a>(tree: &'a Value, test: &impl Fn(&Value) -> bool) -> Option<&'a Value> {
+    tree["items"]
+        .as_array()?
+        .iter()
+        .find_map(|i| if test(i) { Some(i) } else { tree_item(i, test) })
+}
+
+#[test]
+fn native_tree_layout_multi_selection_is_snapshot_bound_and_not_staging() {
+    let repo = Repo::new();
+    std::fs::create_dir(repo.wc.join("dir")).unwrap();
+    for n in ["a.txt", "b.txt", "c.txt"] {
+        repo.write(&format!("dir/{n}"), "base\n");
+    }
+    repo.svn(&["add", "dir"]);
+    repo.svn(&["commit", "-m", "tree"]);
+    repo.write("dir/a.txt", "a changed");
+    repo.write("dir/b.txt", "b changed");
+    let mut host = Host::configured(&repo, rev49_capabilities(), false, true);
+    let view = host.render();
+    let native = |v: &Value| {
+        node(v, "files").unwrap()["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| {
+                n["id"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("changes-native-"))
+            })
+            .unwrap()
+            .clone()
+    };
+    let tree = native(&view);
+    assert_eq!(tree["selected"], json!([]));
+    let folder = tree_item(&tree, &|i| i["text"] == "dir").unwrap();
+    assert_eq!(folder["items"].as_array().unwrap().len(), 2);
+    host.send(
+        "change",
+        json!({"page":"svn","id":tree["id"],"property":"selected","value":[folder["id"]]}),
+    );
+    let count = host.until("winc/update");
+    assert!(
+        count["params"]["node"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("2 selected")
+    );
+    assert!(!repo.svn(&["status"]).contains("winc-staged"));
+    // External change after choosing a directory must not join the old selection.
+    repo.write("dir/c.txt", "new change");
+    let refreshed = host.click("refresh");
+    let new_tree = native(&refreshed);
+    assert_ne!(tree["id"], new_tree["id"]);
+    let c = tree_item(&new_tree, &|i| {
+        i["text"].as_str().is_some_and(|s| s.ends_with("c.txt"))
+    })
+    .unwrap();
+    host.send(
+        "change",
+        json!({"page":"svn","id":tree["id"],"property":"selected","value":[c["id"]]}),
+    );
+    let staged = host.change("bulk", json!(5));
+    assert!(staged.to_string().contains("✓ M a.txt"));
+    assert!(staged.to_string().contains("✓ M b.txt"));
+    assert!(!staged.to_string().contains("✓ M c.txt"));
+    let status = repo.svn(&["status", "--changelist", "winc-staged"]);
+    assert!(
+        status.contains("dir/a.txt")
+            && status.contains("dir/b.txt")
+            && !status.contains("dir/c.txt"),
+        "{status}"
+    );
+    let flat = native(&host.change("bulk", json!(7)));
+    assert!(tree_item(&flat, &|i| i["text"] == "dir").is_none());
+    assert!(
+        tree_item(&flat, &|i| i["text"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("c.txt")))
+        .is_some()
+    );
+    host.send(
+        "pageResized",
+        json!({"page":"svn","width":160,"height":710}),
+    );
+    assert!(!host.render().to_string().contains("changes-native-"));
+}
+
+#[cfg(target_os = "linux")]
+fn make_text_conflict(repo: &Repo) {
+    let second = repo.base.join("peer");
+    repo.svn_at(
+        &repo.base,
+        &[
+            "checkout",
+            &format!("{}/trunk", repo.url),
+            second.to_str().unwrap(),
+        ],
+    );
+    repo.write("other.txt", "mine\n");
+    std::fs::write(second.join("other.txt"), "theirs\n").unwrap();
+    repo.svn_at(&second, &["commit", "-m", "incoming"]);
+    repo.svn(&["update", "--accept", "postpone"]);
+    let status = repo.svn(&["status", "--xml"]);
+    assert!(status.contains("item=\"conflicted\""), "{status}");
+}
+
+#[cfg(target_os = "linux")]
+fn conflict_host_result(repo: &Repo, msg: &Value, diffs: &mut Vec<Value>) -> Option<Value> {
+    match msg["method"].as_str()? {
+        "winc/readFile" => {
+            let p = &msg["params"]["remote"];
+            assert_eq!(p["host"], "test");
+            let path = p["path"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("/work dir/")
+                .unwrap();
+            assert!(!path.contains(".."));
+            let text = std::fs::read_to_string(repo.wc.join(path)).unwrap();
+            Some(json!({"text":text}))
+        }
+        "winc/getEditor" => Some(json!({
+            "document":91,"revision":7,"remote":{"host":"test","path":"/work dir/other.txt"},
+            "readOnly":false,"modified":false,"text":std::fs::read_to_string(repo.wc.join("other.txt")).unwrap()
+        })),
+        "winc/showDiff" => {
+            diffs.push(msg["params"].clone());
+            Some(json!({"document":92}))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn ssh_text_conflict_sources_review_and_explicit_resolution() {
+    let repo = Repo::new();
+    make_text_conflict(&repo);
+    let mut host = Host::configured(&repo, modern_capabilities(), false, true);
+    let view = host.switch_to_ssh(&repo);
+    assert!(view.to_string().contains("Text conflict"), "{view}");
+    let tree = node(&view, "files").unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["children"][0])
+        .find(|r| r["items"][0]["text"] == "other.txt")
+        .unwrap();
+    let item = &tree["items"][0];
+    let menu = tree["menus"][item["menu"].as_str().unwrap()]
+        .as_array()
+        .unwrap();
+    let mut diffs = Vec::new();
+    for title in [
+        "Compare pre-update BASE → MINE (read-only)",
+        "Compare pre-update BASE → THEIRS (read-only)",
+    ] {
+        let entry = menu.iter().find(|m| m["title"] == title).unwrap();
+        host.send(
+            "nodeMenu",
+            json!({"page":"svn","id":tree["id"],"item":item["id"],"entry":entry["id"]}),
+        );
+        host.ssh_with(&repo, "winc/render", |m| {
+            conflict_host_result(&repo, m, &mut diffs)
+        });
+    }
+    assert_eq!(diffs.len(), 2);
+    assert_eq!(diffs[0]["left"]["text"], "base\n");
+    assert_eq!(diffs[0]["right"]["text"], "mine\n");
+    assert_eq!(diffs[1]["left"]["text"], "base\n");
+    assert_eq!(diffs[1]["right"]["text"], "theirs\n");
+    assert!(diffs[0]["right"].get("remote").is_none());
+    let context = json!({"remote":{"host":"test","path":"/work dir/other.txt"}});
+    let action = json!({"action":"remote-resolve-working","context":context});
+    host.send("action", action.clone());
+    let rejected = host.ssh_with(&repo, "winc/render", |m| {
+        conflict_host_result(&repo, m, &mut diffs)
+    });
+    assert!(node(&rejected, "confirm").is_none());
+    assert!(
+        repo.svn(&["status", "--xml"])
+            .contains("item=\"conflicted\"")
+    );
+    repo.write("other.txt", "manual merge\n");
+    for approve in ["cancel", "stale", "source-stale", "confirm"] {
+        host.send("action", action.clone());
+        let view = host.ssh_with(&repo, "winc/render", |m| {
+            conflict_host_result(&repo, m, &mut diffs)
+        });
+        assert!(node(&view, "confirm").is_some(), "{view}");
+        if approve == "stale" {
+            repo.write("other.txt", "changed after review\n");
+        }
+        if approve == "source-stale" {
+            // svn resolve removes these backup artifacts, so changes also
+            // invalidate the approval even when the working file is untouched.
+            repo.write("other.txt.mine", "changed conflict backup\n");
+        }
+        host.send(
+            "click",
+            json!({"page":"svn","id":if approve=="cancel"{"cancel"}else{"confirm"}}),
+        );
+        host.ssh_with(&repo, "winc/render", |m| {
+            conflict_host_result(&repo, m, &mut diffs)
+        });
+        let status = repo.svn(&["status", "--xml"]);
+        assert_eq!(
+            status.contains("item=\"conflicted\""),
+            approve != "confirm",
+            "{status}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.wc.join("other.txt")).unwrap(),
+        "changed after review\n"
+    );
+}
+
+#[test]
+fn property_conflict_classified_without_text_merge_actions() {
+    let repo = Repo::new();
+    repo.svn(&["propset", "test:color", "base", "other.txt"]);
+    repo.svn(&["commit", "-m", "base property", "other.txt"]);
+    let second = repo.base.join("peer");
+    repo.svn_at(
+        &repo.base,
+        &[
+            "checkout",
+            &format!("{}/trunk", repo.url),
+            second.to_str().unwrap(),
+        ],
+    );
+    repo.svn(&["propset", "test:color", "mine", "other.txt"]);
+    repo.svn_at(&second, &["propset", "test:color", "theirs", "other.txt"]);
+    repo.svn_at(&second, &["commit", "-m", "incoming prop"]);
+    repo.svn(&["update", "--accept", "postpone"]);
+    let mut h = Host::configured(&repo, modern_capabilities(), false, true);
+    let view = h.render();
+    assert!(view.to_string().contains("Property conflict"), "{view}");
+    let tree = node(&view, "files").unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["children"][0])
+        .find(|r| r["items"][0]["text"] == "other.txt")
+        .unwrap();
+    let item = &tree["items"][0];
+    let menu = &tree["menus"][item["menu"].as_str().unwrap()];
+    assert!(!menu.to_string().contains("resolve-working"));
+    assert!(!menu.to_string().contains("conflict-mine"));
 }

@@ -46,6 +46,35 @@ pub(super) fn route(msg: &Value) -> bool {
     false
 }
 
+/// Foreground host requests share the same serialized reply slot as svn.
+pub(super) fn host_request(epoch: u64, method: &str, params: Value) -> Result<Value> {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let body = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string();
+    ensure!(body.len() <= DIFF_LIMIT, t("sidebar.tooLarge"));
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut slot = PENDING.lock().unwrap();
+        ensure!(
+            slot.is_none() && SESSION.load(Ordering::SeqCst) == epoch,
+            t("remote.failed")
+        );
+        frame(body)?;
+        *slot = Some((id, tx));
+    }
+    let reply = rx.recv_timeout(Duration::from_secs(if method == "winc/showPick" {
+        120
+    } else {
+        10
+    }));
+    PENDING.lock().unwrap().take();
+    ensure!(SESSION.load(Ordering::SeqCst) == epoch, t("remote.failed"));
+    let reply = reply.context(t("remote.failed"))?;
+    if let Some(error) = reply["error"]["message"].as_str() {
+        anyhow::bail!("{error}");
+    }
+    reply.get("result").cloned().context(t("remote.failed"))
+}
+
 #[derive(Clone)]
 pub(crate) struct Remote {
     pub host: String,

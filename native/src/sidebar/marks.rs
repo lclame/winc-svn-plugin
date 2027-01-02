@@ -8,6 +8,9 @@ pub(super) struct Marks {
     pub enabled: bool,
     pub show_page: bool,
     pub native_menus: bool,
+    pub multi_tree: bool,
+    pub tree_limit: usize,
+    pub tree_depth: usize,
     removal: bool,
     per_message: usize,
     limit: usize,
@@ -29,6 +32,19 @@ impl Marks {
             && caps["nodeProperties"]["tree"]
                 .as_array()
                 .is_some_and(|p| p.iter().any(|v| v == "items.menu"));
+        self.multi_tree = self.native_menus
+            && caps["revision"].as_u64().unwrap_or(0) >= 49
+            && caps["nodeProperties"]["tree"].as_array().is_some_and(|p| {
+                p.iter().any(|v| v == "selected") && p.iter().any(|v| v == "items.items")
+            });
+        self.tree_limit = caps["limits"]["treeItems"]
+            .as_u64()
+            .unwrap_or(5000)
+            .clamp(1, 5000) as usize;
+        self.tree_depth = caps["limits"]["treeDepth"]
+            .as_u64()
+            .unwrap_or(16)
+            .clamp(2, 32) as usize;
         self.removal = caps["fileMarkRemoval"] == true;
         self.per_message = caps["limits"]["marks"]
             .as_u64()

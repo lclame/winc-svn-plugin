@@ -1,5 +1,5 @@
 use super::*;
-use crate::svn::{Entry, FileDiff};
+use crate::svn::{Entry, FileDiff, log::LogQuery};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -112,12 +112,17 @@ impl History {
     }
 
     fn visible(&self) -> impl Iterator<Item = &Entry> {
-        let filter = if self.query == self.search {
-            String::new()
+        // The backend has already filtered a submitted query. While typing,
+        // parse once over loaded entries; malformed filters never show misleading matches.
+        let filter = LogQuery::parse(if self.query == self.search {
+            ""
         } else {
-            self.query.to_lowercase()
-        };
-        self.entries.iter().filter(move |e| e.matches(&filter))
+            &self.query
+        })
+        .ok();
+        self.entries
+            .iter()
+            .filter(move |e| filter.as_ref().is_some_and(|q| q.matches(e)))
     }
 
     fn select(&mut self, rev: Option<u64>) {
@@ -231,7 +236,7 @@ impl History {
         }
         let input = if file { "file-query" } else { "query" };
         let mut controls = vec![json!({"type":"input","id":input,"value":self.query,
-                   "placeholder":t("log.hint"),"tooltip":t("log.enter")})];
+                   "placeholder":t("log.hint"),"tooltip":t("log.filterHint")})];
         if !loading {
             controls.push(icon("search", "log.search", "search"));
             controls.push(icon("refresh", "panel.refresh", "refresh"));
@@ -381,6 +386,7 @@ impl Sidebar {
                 if method == "winc/input" && (!h.query.is_empty() || h.search.is_empty()) {
                     h.select(h.revision)
                 } else {
+                    LogQuery::parse(&h.query)?;
                     h.search = h.query.clone();
                     self.load_history(false)?;
                 }
@@ -390,6 +396,7 @@ impl Sidebar {
                     return Ok(false);
                 }
                 if id != "older" {
+                    LogQuery::parse(&h.query)?;
                     h.search = h.query.clone()
                 }
                 self.load_history(id == "older")?;

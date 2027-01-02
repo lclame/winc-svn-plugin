@@ -102,6 +102,7 @@ impl Sidebar {
                 .insert(self.root.clone(), std::mem::take(&mut self.stage.message));
         }
         let _ = self.marks.clear();
+        let _ = self.editor_ops.clear();
         self.root = root;
         self.stage = staging::Stage::default();
         self.stage.message = self.workspace.drafts.remove(&self.root).unwrap_or_default();

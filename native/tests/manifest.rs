@@ -62,6 +62,8 @@ fn translations_and_ui_references() {
         "remote-unstage",
         "remote-revert",
         "remote-update",
+        "remote-rollback",
+        "remote-resolve-working",
     ] {
         targets.insert(format!("main:lizhian.svn.{name}"));
     }
@@ -78,6 +80,17 @@ fn scoped_process_permissions_and_command_safety() {
     let helper = "${plugin:dir}/.winc-bin/bin/winc-svn-ui";
     let version = env!("CARGO_PKG_VERSION");
     assert_eq!(MANIFEST["version"], version);
+    assert!(
+        MANIFEST["main"].get("binaries").is_none(),
+        "fork must not install upstream prebuilt release"
+    );
+    assert_eq!(MANIFEST["main"]["documents"], json!(["*"]));
+    assert!(
+        MANIFEST["main"]["documentPatterns"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && !a.contains(&json!("*")))
+    );
+
     assert_eq!(
         MANIFEST["permissions"],
         json!([
@@ -268,6 +281,10 @@ fn keys_follow_git_on_each_platform_and_target_the_sidebar() {
             remote_keys.get(format!("{cmd}+t").as_str()),
             Some(&"main:lizhian.svn.remote-update")
         );
-        assert_eq!(remote_keys.len(), 1);
+        assert_eq!(
+            remote_keys.get(format!("{cmd}+alt+z").as_str()),
+            Some(&"main:lizhian.svn.remote-rollback")
+        );
+        assert_eq!(remote_keys.len(), 2);
     }
 }

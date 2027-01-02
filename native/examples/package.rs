@@ -110,15 +110,41 @@ fn notices(packages: BTreeMap<String, Value>, file: &Path) -> Result<()> {
     Ok(())
 }
 
+fn source_identity(root: &Path) -> String {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8(out.stdout).ok()?.trim().to_owned())
+    };
+    let Some(head) = git(&["rev-parse", "HEAD"])
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return "source-archive".into();
+    };
+    match git(&["status", "--porcelain", "--untracked-files=normal"]) {
+        Some(status) if status.is_empty() => head,
+        Some(_) => format!("{head}+dirty"),
+        None => format!("{head}+status-unknown"),
+    }
+}
+
 fn build(
     native: &Path,
     target: &str,
     host: &str,
     binary: &str,
+    identity: &str,
     packages: &mut BTreeMap<String, Value>,
 ) -> Result<PathBuf> {
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(native)
+        .env("WINC_SVN_BUILD_ID", identity)
         .args(["build", "--release", "--locked", "--bin", PROGRAM]);
     if SYSTEM == "macos" {
         cmd.env("MACOSX_DEPLOYMENT_TARGET", "13.0");
@@ -195,10 +221,25 @@ fn main() -> Result<()> {
     let exe = staged.join("bin").join(&binary);
     fs::create_dir_all(staged.join("bin"))?;
     fs::create_dir(staged.join("locales"))?;
+    let identity = source_identity(root);
     let mut packages = BTreeMap::new();
     if universal {
-        let arm = build(native, "aarch64-apple-darwin", host, &binary, &mut packages)?;
-        let intel = build(native, "x86_64-apple-darwin", host, &binary, &mut packages)?;
+        let arm = build(
+            native,
+            "aarch64-apple-darwin",
+            host,
+            &binary,
+            &identity,
+            &mut packages,
+        )?;
+        let intel = build(
+            native,
+            "x86_64-apple-darwin",
+            host,
+            &binary,
+            &identity,
+            &mut packages,
+        )?;
         run(Command::new("lipo")
             .arg("-create")
             .arg(arm)
@@ -206,7 +247,10 @@ fn main() -> Result<()> {
             .arg("-output")
             .arg(&exe))?;
     } else {
-        fs::copy(build(native, host, host, &binary, &mut packages)?, &exe)?;
+        fs::copy(
+            build(native, host, host, &binary, &identity, &mut packages)?,
+            &exe,
+        )?;
     }
     if SYSTEM == "macos" {
         run(Command::new("codesign")
@@ -216,6 +260,15 @@ fn main() -> Result<()> {
             .args(["--verify", "--all-architectures", "--strict"])
             .arg(&exe))?;
     }
+    // A correctly named archive is insufficient: the bundled helper itself
+    // must identify the same version before packaging.
+    let version = Command::new(&exe).arg("--version").output()?;
+    ensure!(
+        version.status.success()
+            && String::from_utf8(version.stdout)?.trim() == format!("{PROGRAM} {VERSION}"),
+        "Packaged helper version mismatch"
+    );
+    println!("Source identity: {identity}");
     let mut files = vec![
         "README.md",
         "README.zh-CN.md",

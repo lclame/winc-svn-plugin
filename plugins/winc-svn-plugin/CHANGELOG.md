@@ -1,5 +1,15 @@
 # 1.5.0 · 2026-12-28
 
+## 1.5.1-ssh.1 (unpublished fork prerelease)
+
+- Capability-gated native multi-selection and directory/flat layouts.
+- Optional revision-bound saved UTF-8 line marks; confirmed SSH caret-hunk undo in the editor only.
+- Text/property/tree conflict classification, read-only original conflict source comparisons, and confirmed manual text resolution.
+- Structured author/date/path/text history filters and cached pagination.
+- Fork version/build identity and manual-package helper version checks; no upstream binary pins.
+- Remote working-copy discovery and native remote three-way merge remain intentionally unavailable.
+
+
 - 手动安装和插件市场共用完整的 `winc-svn-plugin` 压缩包。
 - 在「日志」和「历史」中单击改动文件，在编辑区并排对比提交前后的只读文本。非文本文件在下栏显示新旧版本、文件大小和变化量。
 - 改动列表沿用 Git 状态配色，右侧显示状态字母。读取差异时只在当前行显示加载动画，路径保持原位。
